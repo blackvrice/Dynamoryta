@@ -23,22 +23,31 @@
 재사용: layer/mask 필터 규칙 (`CollisionFilter`), 결정적 정렬 원칙, 접촉 Enter/Exit 쌍 비교 방식, 고정 틱 구조.
 개선/신규: 그 밖의 모든 물리 기능 (강체 · 충돌 형상 · 솔버 · 관절 · 질의 · CCD 등).
 
-## 2. 지금까지 만든 것 (컴파일 · 테스트 전)
+## 2. v0.1.0 — 만든 것과 검증 (2026-12-10)
 
-- CMake 루트 (`CMakeLists.txt`), 컴파일러 설정 (결정론용 `/fp:precise /fp:contract-`, `-ffp-contract=off`), 버전 헤더 템플릿,
-  Axiontela 잠금 파일 · `AxiontelaDependency.cmake` (Serivexa 와 같은 PACKAGE/SYSTEM/SOURCE 방식).
-- 공개 헤더: `core/Config.hpp` (DYNAMORYTA_API, ABI 이름공간), `core/Math.hpp` (Mat3 · 고유분해 · Transform3 · Aabb3 · 2D),
-  `core/Types.hpp` (핸들 · 오류 · BodyType · MotionQuality · CollisionFilter), `materials/Material.hpp` (혼합 규칙),
-  `collision/Shape3D.hpp` (Sphere · Box · Capsule · Cylinder · ConvexHull · TriangleMesh · HeightField · Plane · Compound).
-- 구현: `src/collision/Shape3D.cpp` (질량 특성 · 메시 BVH · 높이장), `ConvexHullBuilder.cpp` (증분 볼록 껍질 + 같은 평면 면 합치기),
-  `Gjk3D.cpp` (GJK · EPA · 보수적 전진 쓸기), `Contact3D.cpp` (SAT + 면 자르기, 해석식 구/캡슐/상자, 평면, 다양체 축소).
+**Sandbox 호환 2D 커널** (Sandbox 에서 추출 — 식 · 연산 순서 그대로):
+`collision/Circle2D.hpp` (`circleOverlapPush` · `resolveCircleTiles` · `sweepCircle` · `circlesTouch`),
+`dynamics/VelocityCommand2D.hpp` (`applyVelocityCommand`). Sandbox 의 CollisionSystem · ScriptHost · SimulationWorld 가 이것을 쓴다
+(Sandbox ADR-0295, 브랜치 `feature/dynamoryta-integration`).
+
+**3D 기반 (신규)**: `core/Math.hpp` (Mat3 · 고유분해 · Transform3 · Aabb3 · 2D), `core/Types.hpp`, `materials/Material.hpp`,
+`collision/Shape3D.hpp` (Sphere · Box · Capsule · Cylinder · ConvexHull · TriangleMesh · HeightField · Plane · Compound — 질량 특성 ·
+메시 BVH), 볼록 껍질 생성, GJK · EPA · 보수적 전진 쓸기, 접촉 다양체 (SAT + 면 자르기, 해석식 구/캡슐/상자, 평면).
+**공개 API 로 노출된 것은 모양 · 질량뿐**이다 — GJK · 접촉 생성은 내부 (src/) 이고 월드가 아직 없어 바깥에서 부를 수 없다.
+
+**빌드 · 패키지**: CMake (C++23, Axiontela 0.1.0 PACKAGE), 설치 · `Dynamoryta::Physics` 내보내기, `tools/package.cmake`
+(Debug + Release 한 패키지, 심볼 별도, manifest · checksums), `tools/test_consumer.cmake`, `packaging/consumer/DynamorytaDependency.cmake`.
+
+**검증 (Windows x64, MSVC 19.44, /WX)** — 실제로 실행한 것만:
+- Debug · Release ctest 2/2: Unit 14 케이스 / 111 단언, Compatibility 5 케이스 / 753,114 단언 (옛 Sandbox 식과 비트 단위 같음).
+- 패키지 `Dynamoryta-0.1.0-windows-x64-msvc.zip` (SHA-256 796e3793…0612): 체크섬 22 파일, 소비자 프로젝트를 FIND_PACKAGE · LOCKFILE
+  (빈 캐시 → 검증된 내려받기) 두 모드 × Debug · Release 로 빌드 · 실행 통과.
+- Linux · macOS · ARM64 · 공유 라이브러리 빌드는 **해 보지 않았다**. CI 워크플로도 아직 없다.
 
 ## 3. 남은 일 (미완성)
 
-1. `src/CMakeLists.txt`, `tests/`, `examples/`, `benchmarks/`, `cmake/DynamorytaInstall.cmake` — **아직 없어서 빌드되지 않는다**.
-2. 광역 단계 (동적 AABB 트리), PhysicsWorld3D (pimpl, 핸들 슬롯맵), 순차 충격량 솔버 (warm start · 마찰 · split impulse),
+1. 광역 단계 (동적 AABB 트리), PhysicsWorld3D (pimpl, 핸들 슬롯맵), 순차 충격량 솔버 (warm start · 마찰 · split impulse),
    섬 · 수면, 투기적 접촉 · TOI, 관절, 질의 (raycast · shape cast · overlap), 이벤트 · 명령 버퍼, 스냅샷 · 상태 해시.
-3. 2D 물리 전체, 캐릭터 컨트롤러, 어댑터 (Serivexa · Nexoryta · GraphicsSDK · Cytoryta).
-4. 테스트 실행, 벤치마크, 패키징 검증, GitHub Actions.
-
-모든 항목은 실행 · 검증 전이다. 위 코드는 한 번도 컴파일되지 않았다.
+2. 2D 강체 물리 전체, 캐릭터 컨트롤러, 어댑터 (Serivexa · Nexoryta · GraphicsSDK · Cytoryta — Cytoryta 는 저장소가 아직 없다).
+3. 벤치마크, GitHub Actions (빌드 · 시험 · 패키지 · 릴리스), Linux · macOS 패키지.
+4. GitHub 저장소 · v0.1.0 릴리스 — Sandbox 의 `dynamoryta.lock.json` 이 가리키는 URL. 올리기 전에는 Sandbox 가 로컬 캐시로만 빌드된다.
