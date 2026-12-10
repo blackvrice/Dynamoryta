@@ -1,0 +1,2 @@
+add_executable(dynamoryta_example_circles circles.cpp)
+target_link_libraries(dynamoryta_example_circles PRIVATE Dynamoryta::Physics dynamoryta_warnings)

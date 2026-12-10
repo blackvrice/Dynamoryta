@@ -1,0 +1,30 @@
+# 테스트. 이름 규칙: "<주제>: <행동> <조건>"
+add_library(dynamoryta_doctest_main STATIC main.cpp)
+target_include_directories(dynamoryta_doctest_main SYSTEM PUBLIC third_party)
+target_compile_definitions(dynamoryta_doctest_main PUBLIC DOCTEST_CONFIG_USE_STD_HEADERS)
+target_compile_features(dynamoryta_doctest_main PUBLIC cxx_std_23)
+target_compile_options(dynamoryta_doctest_main PUBLIC "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
+
+# 단위 시험 (내부 헤더 src/ 도 본다 — 정적 빌드에서만: 공유 빌드에서는 내부 기호가 숨겨진다)
+set(_dyn_unit unit/test_shape3d.cpp)
+if(NOT BUILD_SHARED_LIBS)
+    list(APPEND _dyn_unit unit/test_collision3d.cpp)
+endif()
+add_executable(DynamorytaTestsUnit ${_dyn_unit})
+target_link_libraries(DynamorytaTestsUnit PRIVATE Dynamoryta::Physics dynamoryta_doctest_main dynamoryta_warnings)
+target_include_directories(DynamorytaTestsUnit PRIVATE "${PROJECT_SOURCE_DIR}/src")
+add_test(NAME Unit COMMAND DynamorytaTestsUnit --no-intro=true)
+set_tests_properties(Unit PROPERTIES LABELS "unit")
+
+# Sandbox (Genesyra) 호환 — 추출 전 원본 식과 비트 비교
+add_executable(DynamorytaTestsCompatibility compatibility/test_sandbox_circle.cpp)
+target_link_libraries(DynamorytaTestsCompatibility PRIVATE Dynamoryta::Physics dynamoryta_doctest_main dynamoryta_warnings)
+add_test(NAME Compatibility COMMAND DynamorytaTestsCompatibility --no-intro=true)
+set_tests_properties(Compatibility PROPERTIES LABELS "compatibility")
+
+if(BUILD_SHARED_LIBS AND WIN32)
+    foreach(_t DynamorytaTestsUnit DynamorytaTestsCompatibility)
+        add_custom_command(TARGET ${_t} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            $<TARGET_RUNTIME_DLLS:${_t}> $<TARGET_FILE_DIR:${_t}> COMMAND_EXPAND_LISTS)
+    endforeach()
+endif()

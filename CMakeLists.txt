@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(Dynamoryta VERSION 0.4.0 DESCRIPTION "Cross-platform C++23 2D/3D rigid body physics SDK" LANGUAGES CXX)
+project(Dynamoryta VERSION 0.1.0 DESCRIPTION "Cross-platform C++23 2D/3D rigid body physics SDK" LANGUAGES CXX)
 
 # Dynamoryta — 독립 C++23 물리 SDK (Axiontela 기반). docs/ARCHITECTURE.md
 # 공개 타깃은 하나: Dynamoryta::Physics. 내부 모듈 (core · collision · spatial · solver · ...) 은 디렉터리로 나누고
@@ -9,7 +9,7 @@ set(DYNAMORYTA_IS_TOP_LEVEL ${PROJECT_IS_TOP_LEVEL})
 
 option(DYNAMORYTA_BUILD_TESTS "Build Dynamoryta tests" ${DYNAMORYTA_IS_TOP_LEVEL})
 option(DYNAMORYTA_BUILD_EXAMPLES "Build Dynamoryta examples" ${DYNAMORYTA_IS_TOP_LEVEL})
-option(DYNAMORYTA_BUILD_BENCHMARKS "Build Dynamoryta benchmarks" ${DYNAMORYTA_IS_TOP_LEVEL})
+option(DYNAMORYTA_BUILD_BENCHMARKS "Build Dynamoryta benchmarks" OFF)
 option(DYNAMORYTA_INSTALL "Generate Dynamoryta install rules" ON)
 option(DYNAMORYTA_WARNINGS_AS_ERRORS "Treat warnings as errors" OFF)
 option(DYNAMORYTA_ENABLE_SANITIZERS "Build with ASan + UBSan (GCC/Clang) or ASan (MSVC)" OFF)
@@ -37,7 +37,7 @@ set(DYNAMORYTA_AXIONTELA_MODE "PACKAGE" CACHE STRING "How to obtain Axiontela (P
 set_property(CACHE DYNAMORYTA_AXIONTELA_MODE PROPERTY STRINGS PACKAGE SYSTEM SOURCE)
 set(DYNAMORYTA_AXIONTELA_SOURCE_DIR "${PROJECT_SOURCE_DIR}/../Axiontela" CACHE PATH "Axiontela checkout (SOURCE mode)")
 # 실제로 쓰는 Axiontela 모듈 — 설치된 DynamorytaConfig 도 같은 목록을 찾는다
-set(DYNAMORYTA_AXIONTELA_COMPONENTS Base Diagnostics Math Task Profiling Utility)
+set(DYNAMORYTA_AXIONTELA_COMPONENTS Base Math)
 include(cmake/AxiontelaDependency.cmake)
 axiontela_dependency(
     MODE ${DYNAMORYTA_AXIONTELA_MODE}
