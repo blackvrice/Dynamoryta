@@ -25,9 +25,20 @@ target_include_directories(DynamorytaPhysics
         "${CMAKE_CURRENT_SOURCE_DIR}")
 target_compile_definitions(DynamorytaPhysics PRIVATE DYNAMORYTA_BUILDING)
 # 공개 헤더가 Axiontela Base · Math 헤더를 쓴다 (값 타입 · Result) → PUBLIC
+# 내부 구현에서 Collections · Memory · Time · Threading · Profiling · Task · Utility · Diagnostics 사용 → PRIVATE
 target_link_libraries(DynamorytaPhysics
     PUBLIC Axiontela::Base Axiontela::Math
-    PRIVATE $<BUILD_INTERFACE:dynamoryta_warnings> $<BUILD_INTERFACE:dynamoryta_fp>)
+    PRIVATE
+        Axiontela::Diagnostics
+        Axiontela::Utility
+        Axiontela::Time
+        Axiontela::Collections
+        Axiontela::Memory
+        Axiontela::Threading
+        Axiontela::Profiling
+        Axiontela::Task
+        $<BUILD_INTERFACE:dynamoryta_warnings>
+        $<BUILD_INTERFACE:dynamoryta_fp>)
 if(MSVC)
     target_compile_options(DynamorytaPhysics PUBLIC /utf-8)
 endif()
