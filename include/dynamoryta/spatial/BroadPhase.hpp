@@ -73,6 +73,9 @@ public:
     void computeAllPairs(std::vector<BroadPhasePair>& outPairs) const;
     // 이동한 프록시 목록 기반 증분 쌍 생성 (또는 전체 생성)
     void computePairsForProxies(std::span<const i32> movedProxies, std::vector<BroadPhasePair>& outPairs) const;
+    // 병렬 광역 질의 지원: 활성 잎 프록시 목록 수집 및 지정 잎 범위에 대한 읽기 전용 겹침 쌍 수집
+    void collectLeaves(std::vector<i32>& outLeaves) const;
+    void computePairsForLeafRange(std::span<const i32> leaves, std::vector<BroadPhasePair>& outPairs) const;
 
 private:
     struct Node {
@@ -127,6 +130,8 @@ public:
                  const std::function<bool(i32 proxyId, u32 userData, f32& maxTInOut)>& callback) const;
     void computeAllPairs(std::vector<BroadPhasePair>& outPairs) const;
     void computePairsForProxies(std::span<const i32> movedProxies, std::vector<BroadPhasePair>& outPairs) const;
+    void collectLeaves(std::vector<i32>& outLeaves) const;
+    void computePairsForLeafRange(std::span<const i32> leaves, std::vector<BroadPhasePair>& outPairs) const;
 
 private:
     struct Node {

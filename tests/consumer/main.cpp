@@ -76,6 +76,35 @@ int main() {
         }
     }
 
+    // 3) v0.3.0 병렬 결정론 · 지연 명령 · 배치 광선 질의
+    {
+        PhysicsSettings s{};
+        s.executionMode = ExecutionMode::Deterministic;
+        s.workerCount = 4;
+        PhysicsWorld3D w3d(s);
+        BodyDesc3D b{};
+        b.position = {0.f, 2.f, 5.f};
+        b.shape = SphereShape(0.5f);
+        auto id = w3d.createBody(b);
+        if (!id) {
+            std::puts("v0.3.0 createBody failed");
+            return 1;
+        }
+        PhysicsCommandBuffer3D cmd;
+        cmd.setLinearVelocity(*id, {1.f, 0.f, 0.f}, 1);
+        if (!w3d.applyCommands(cmd) || !w3d.stepFixed(1.f / 60.f)) {
+            std::puts("v0.3.0 applyCommands/stepFixed failed");
+            return 1;
+        }
+        Ray3D rays[1] = {{{0.f, 2.f, 0.f}, {0.f, 0.f, 1.f}, 20.f}};
+        std::optional<RaycastHit3D> hits[1]{};
+        w3d.batchRaycastClosest(rays, hits);
+        if (!hits[0].has_value() || hits[0]->body != *id) {
+            std::puts("v0.3.0 batchRaycastClosest failed");
+            return 1;
+        }
+    }
+
     std::printf("Dynamoryta %d.%d.%d consumer OK (Axiontela %s, sphere mass %.3f)\n", linkedVersion().major,
                 linkedVersion().minor, linkedVersion().patch, kAxiontelaVersionString, static_cast<double>(m.mass));
     return 0;

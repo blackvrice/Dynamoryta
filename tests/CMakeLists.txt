@@ -24,6 +24,13 @@ target_link_libraries(DynamorytaTestsIntegration PRIVATE Dynamoryta::Physics dyn
 add_test(NAME Integration COMMAND DynamorytaTestsIntegration --no-intro=true)
 set_tests_properties(Integration PROPERTIES LABELS "integration")
 
+# 병렬 물리 · Island · 워커 수별 결정론 시험
+add_executable(DynamorytaTestsDeterminism
+    determinism/test_parallel_determinism.cpp)
+target_link_libraries(DynamorytaTestsDeterminism PRIVATE Dynamoryta::Physics dynamoryta_doctest_main dynamoryta_warnings)
+add_test(NAME Determinism COMMAND DynamorytaTestsDeterminism --no-intro=true)
+set_tests_properties(Determinism PROPERTIES LABELS "determinism")
+
 # 모듈 의존성 순환 검사 테스트
 add_test(NAME ModuleDeps COMMAND ${CMAKE_COMMAND} -P "${PROJECT_SOURCE_DIR}/tools/check_module_deps.cmake")
 set_tests_properties(ModuleDeps PROPERTIES LABELS "module")
@@ -35,7 +42,7 @@ add_test(NAME Compatibility COMMAND DynamorytaTestsCompatibility --no-intro=true
 set_tests_properties(Compatibility PROPERTIES LABELS "compatibility")
 
 if(BUILD_SHARED_LIBS AND WIN32)
-    foreach(_t DynamorytaTestsUnit DynamorytaTestsIntegration DynamorytaTestsCompatibility)
+    foreach(_t DynamorytaTestsUnit DynamorytaTestsIntegration DynamorytaTestsDeterminism DynamorytaTestsCompatibility)
         add_custom_command(TARGET ${_t} POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
             $<TARGET_RUNTIME_DLLS:${_t}> $<TARGET_FILE_DIR:${_t}> COMMAND_EXPAND_LISTS)
     endforeach()

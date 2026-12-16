@@ -15,6 +15,7 @@
 #include <dynamoryta/core/Types.hpp>
 #include <dynamoryta/dynamics/RigidBody.hpp>
 #include <dynamoryta/query/Query.hpp>
+#include <dynamoryta/simulation/CommandBuffer.hpp>
 #include <dynamoryta/world/Events.hpp>
 
 namespace dynamoryta::inline DYNAMORYTA_ABI_NAMESPACE {
@@ -38,6 +39,8 @@ public:
     [[nodiscard]] PhysicsStatistics statistics() const noexcept;
 
     // --- 시뮬레이션 ----------------------------------------------------------
+    // 지연 명령 버퍼를 안전한 시점에 논리적 순서로 일괄 적용한다.
+    [[nodiscard]] Status applyCommands(const PhysicsCommandBuffer2D& buffer);
     // 가변 dt 를 내부 고정 시간 간격 누적기(fixedTimeStep, maxSubSteps)로 스텝한다.
     // 반환: 실제 실행된 서브스텝 수.
     [[nodiscard]] Result<u32> step(f32 dt);
@@ -112,9 +115,12 @@ public:
     [[nodiscard]] std::optional<ClosestPointHit2D> closestPoint(Vec2 point, f32 maxDistance,
                                                                 const QueryFilter2D& filter = {}) const;
 
-    // 배치 광선 질의 (v0.3.0 병렬 처리 지원)
+    // 배치 공간 질의 (v0.3.0 병렬 처리 지원)
     void batchRaycastClosest(std::span<const Ray2D> rays, std::span<std::optional<RaycastHit2D>> outHits,
                              const QueryFilter2D& filter = {}) const;
+    void batchClosestPoint(std::span<const Vec2> points, f32 maxDistance,
+                           std::span<std::optional<ClosestPointHit2D>> outHits,
+                           const QueryFilter2D& filter = {}) const;
 
 private:
     struct Impl;

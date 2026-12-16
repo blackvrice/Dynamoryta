@@ -1,20 +1,24 @@
-// 3D 강체 물리 월드 구현 (world 모듈).
-// 기존 src/collision/Gjk3D · Contact3D 와 Axiontela SlotMap · SmallVector · Arena · Stopwatch 를 통합한다.
+// 3D 강체 물리 월드 구현 (world 모듈 — v0.3.0 Parallel Physics & Multi-core Optimization).
+// Axiontela JobSystem · TaskGraph · parallelFor · SlotMap · SmallVector · Arena · Stopwatch 를 통합한다.
 
 #include <dynamoryta/world/PhysicsWorld3D.hpp>
 #include <dynamoryta/spatial/BroadPhase.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <thread>
 #include <unordered_map>
 
-#include <axiontela/collections/SmallVector.hpp>
 #include <axiontela/collections/SlotMap.hpp>
+#include <axiontela/collections/SmallVector.hpp>
 #include <axiontela/memory/Arena.hpp>
+#include <axiontela/task/JobSystem.hpp>
+#include <axiontela/task/TaskScheduler.hpp>
 #include <axiontela/time/Stopwatch.hpp>
 
 #include "collision/Contact3D.hpp"
 #include "collision/Gjk3D.hpp"
+#include "island/IslandBuilder.hpp"
 
 namespace dynamoryta::inline DYNAMORYTA_ABI_NAMESPACE {
 
@@ -73,7 +77,6 @@ struct BodyRecord3D {
         }
         const Mat3 R = Mat3::fromQuat(xf.rotation);
         worldInvInertia = R * localInvInertia * transpose(R);
-        // 월드 축별 회전 잠금 적용
         if (hasAxis(angularLock, AxisLock::X)) {
             worldInvInertia.c0 = {};
             worldInvInertia.c1.x = 0.f;
@@ -137,10 +140,26 @@ struct CachedContact3D {
     bool activeThisStep = false;
 };
 
+struct NarrowResult3D {
+    bool valid = false;
+    bool isTrigger = false;
+    u32 bodyDenseA = 0;
+    u32 bodyDenseB = 0;
+    ColliderId colliderA{};
+    ColliderId colliderB{};
+    Material matA{};
+    Material matB{};
+    Transform3 xfA{};
+    Transform3 xfB{};
+    detail::Manifold3 raw{};
+};
+
 struct SolverConstraint3D {
     u32 manifoldIndex = 0;
-    BodyId bodyA{};
-    BodyId bodyB{};
+    u32 bodyDenseA = 0;
+    u32 bodyDenseB = 0;
+    bool isDynA = false;
+    bool isDynB = false;
     Vec3 normal{};
     Vec3 tangent1{};
     Vec3 tangent2{};
@@ -172,14 +191,26 @@ struct SolverConstraint3D {
     return combineMaterials(a, b);
 }
 
-// 3D 두 모양 충돌 (Convex · Plane · TriangleMesh · HeightField · Compound 전체 지원)
+[[nodiscard]] u32 resolveEffectiveWorkers3D(const PhysicsSettings& s) noexcept {
+    if (s.executionMode == ExecutionMode::Sequential) {
+        return 0u;
+    }
+    if (s.workerCount > 0u) {
+        return std::min(s.workerCount, axiontela::JobSystem::kMaxWorkers);
+    }
+    if (s.executionMode == ExecutionMode::Auto) {
+        const u32 hw = std::thread::hardware_concurrency();
+        return hw > 2u ? std::min(8u, hw / 2u) : (hw > 1u ? 1u : 0u);
+    }
+    return 0u;
+}
+
 void collideShapes3D(const Shape3D& a, const Transform3& xfA, const Shape3D& b, const Transform3& xfB, f32 speculative,
                      detail::Manifold3& out) {
     out.count = 0;
     const ShapeType3D ta = a.type();
     const ShapeType3D tb = b.type();
 
-    // 1) Compound 분해
     if (ta == ShapeType3D::Compound) {
         const auto& comp = static_cast<const CompoundShape3D&>(a);
         for (const auto& child : comp.children()) {
@@ -202,14 +233,10 @@ void collideShapes3D(const Shape3D& a, const Transform3& xfA, const Shape3D& b, 
         }
         return;
     }
-
-    // 2) Convex vs Convex
     if (a.isConvex() && b.isConvex()) {
         detail::collideConvex(detail::makeConvex(a, xfA), detail::makeConvex(b, xfB), speculative, out);
         return;
     }
-
-    // 3) Plane vs Convex
     if (ta == ShapeType3D::Plane && b.isConvex()) {
         const auto& pl = static_cast<const PlaneShape3D&>(a);
         const Vec3 wn = xfA.rotateVec(pl.normal());
@@ -226,8 +253,6 @@ void collideShapes3D(const Shape3D& a, const Transform3& xfA, const Shape3D& b, 
         }
         return;
     }
-
-    // 4) TriangleMesh vs Convex
     if (ta == ShapeType3D::TriangleMesh && b.isConvex()) {
         const auto& mesh = static_cast<const TriangleMeshShape3D&>(a);
         const auto nodes = mesh.nodes();
@@ -273,8 +298,6 @@ void collideShapes3D(const Shape3D& a, const Transform3& xfA, const Shape3D& b, 
         }
         return;
     }
-
-    // 5) HeightField vs Convex
     if (ta == ShapeType3D::HeightField && b.isConvex()) {
         const auto& hf = static_cast<const HeightFieldShape3D&>(a);
         const Transform3 bInHf = inverse(xfA) * xfB;
@@ -357,7 +380,6 @@ bool rayTriangle(Vec3 o, Vec3 d, f32 maxT, Vec3 a, Vec3 b, Vec3 c, f32& tOut, Ve
 RayHit3Local raycastShape3D(const Shape3D& shape, const Transform3& xf, Vec3 origin, Vec3 dir, f32 maxT) noexcept {
     RayHit3Local res{};
     if (shape.isConvex()) {
-        // 기존 GJK 선형 쓸기(castConvex) 를 점 광선으로 활용 (Sphere 는 해석식으로 더 빠르고 정확)
         if (shape.type() == ShapeType3D::Sphere) {
             const f32 r = static_cast<const SphereShape3D&>(shape).radius();
             const Vec3 o = origin - xf.position;
@@ -473,14 +495,22 @@ struct PhysicsWorld3D::Impl {
     bool locked = false;
     f32 accumulator = 0.f;
 
+    std::unique_ptr<axiontela::JobSystem> jobSystem;
+
     axiontela::SlotMap<BodyRecord3D, BodyTag> bodies;
     axiontela::SlotMap<ColliderRecord3D, ColliderTag> colliders;
     std::vector<ColliderId> proxyToCollider;
     DynamicTree3D broadPhase{128};
 
+    std::vector<i32> bpLeaves;
+    std::vector<std::vector<BroadPhasePair>> chunkPairs;
     std::vector<BroadPhasePair> pairs;
+    std::vector<NarrowResult3D> narrowResults;
     std::vector<ContactManifold3D> manifolds;
     std::unordered_map<ContactPairKey, CachedContact3D, PairKeyHash3D> contactCache;
+    std::unordered_map<u64, u32> bodyToDense;
+    detail::IslandBuildResult islandBuilder;
+
     std::vector<CollisionEvent3D> pendingCollisionEvents;
     std::vector<TriggerEvent3D> pendingTriggerEvents;
     std::vector<BodySleepEvent3D> pendingSleepEvents;
@@ -488,7 +518,29 @@ struct PhysicsWorld3D::Impl {
     axiontela::Arena frameArena{64 * 1024};
     PhysicsStatistics stats{};
 
-    explicit Impl(const PhysicsSettings& s) : settings(s) {}
+    explicit Impl(const PhysicsSettings& s) : settings(s) { rebuildJobSystem(); }
+
+    void rebuildJobSystem() {
+        const u32 w = resolveEffectiveWorkers3D(settings);
+        if (w == 0u) {
+            jobSystem.reset();
+        } else if (!jobSystem || jobSystem->workerCount() != w) {
+            jobSystem = std::make_unique<axiontela::JobSystem>(w, axiontela::ExecutionMode::Parallel);
+        }
+    }
+
+    [[nodiscard]] bool canRunParallel(usize workCount, usize minThreshold) const noexcept {
+        if (!jobSystem || jobSystem->workerCount() == 0u) {
+            return false;
+        }
+        if (settings.executionMode == ExecutionMode::Sequential) {
+            return false;
+        }
+        if (settings.executionMode == ExecutionMode::Auto) {
+            return workCount >= std::max<usize>(minThreshold, 128);
+        }
+        return workCount >= minThreshold;
+    }
 
     void recomputeBodyMass(BodyRecord3D& body) {
         if (body.type != BodyType::Dynamic) {
@@ -549,7 +601,6 @@ struct PhysicsWorld3D::Impl {
         for (const auto& p : parts) {
             const Vec3 r = p.c - com;
             const f32 r2 = dot(r, r);
-            // 평행축 정리: I_total += I_p + m * (|r|^2 * E - r * r^T)
             const Mat3 shift = (Mat3::identity() * r2 - Mat3::outer(r, r)) * p.m;
             totalI = totalI + p.inertia + shift;
         }
@@ -601,459 +652,438 @@ struct PhysicsWorld3D::Impl {
         }
     }
 
+    void solveIslandBatch(u32 batchIdx, SolverConstraint3D* constraints, std::span<BodyRecord3D> bodyVals) noexcept {
+        const detail::IslandBatch& batch = islandBuilder.batches[batchIdx];
+        for (u32 off = 0; off < batch.islandCount; ++off) {
+            const detail::IslandRange& isl = islandBuilder.islands[batch.firstIsland + off];
+            if (isl.constraintCount == 0) {
+                continue;
+            }
+            const u32 cBegin = isl.constraintOffset;
+            const u32 cEnd = cBegin + isl.constraintCount;
+
+            if (settings.warmStarting) {
+                for (u32 k = cBegin; k < cEnd; ++k) {
+                    const SolverConstraint3D& c = constraints[islandBuilder.islandConstraints[k]];
+                    BodyRecord3D& bodyA = bodyVals[c.bodyDenseA];
+                    BodyRecord3D& bodyB = bodyVals[c.bodyDenseB];
+                    for (u32 pi = 0; pi < c.pointCount; ++pi) {
+                        const auto& sp = c.points[pi];
+                        if (sp.normalImpulse != 0.f || sp.tangentImpulse1 != 0.f || sp.tangentImpulse2 != 0.f) {
+                            const Vec3 P = c.normal * sp.normalImpulse + c.tangent1 * sp.tangentImpulse1 +
+                                           c.tangent2 * sp.tangentImpulse2;
+                            if (c.isDynA) {
+                                bodyA.linearVelocity = bodyA.linearVelocity - P * bodyA.invMass;
+                                bodyA.angularVelocity =
+                                    bodyA.angularVelocity - (bodyA.worldInvInertia * cross(sp.rA, P));
+                            }
+                            if (c.isDynB) {
+                                bodyB.linearVelocity = bodyB.linearVelocity + P * bodyB.invMass;
+                                bodyB.angularVelocity =
+                                    bodyB.angularVelocity + (bodyB.worldInvInertia * cross(sp.rB, P));
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (u32 iter = 0; iter < settings.velocityIterations; ++iter) {
+                for (u32 k = cBegin; k < cEnd; ++k) {
+                    SolverConstraint3D& c = constraints[islandBuilder.islandConstraints[k]];
+                    BodyRecord3D& bodyA = bodyVals[c.bodyDenseA];
+                    BodyRecord3D& bodyB = bodyVals[c.bodyDenseB];
+                    for (u32 pi = 0; pi < c.pointCount; ++pi) {
+                        auto& sp = c.points[pi];
+                        // 1) 2축 마찰
+                        {
+                            const Vec3 vA = bodyA.linearVelocity + cross(bodyA.angularVelocity, sp.rA);
+                            const Vec3 vB = bodyB.linearVelocity + cross(bodyB.angularVelocity, sp.rB);
+                            const Vec3 rv = (vB - vA) - c.surfaceVelocity;
+                            const f32 vt1 = dot(rv, c.tangent1);
+                            const f32 vt2 = dot(rv, c.tangent2);
+                            const f32 slip = std::sqrt(vt1 * vt1 + vt2 * vt2);
+                            const f32 mu = (slip < settings.tolerance.staticFrictionSpeed) ? c.staticFriction : c.friction;
+
+                            const f32 oldT1 = sp.tangentImpulse1;
+                            const f32 oldT2 = sp.tangentImpulse2;
+                            f32 newT1 = oldT1 - vt1 * sp.tangentMass1;
+                            f32 newT2 = oldT2 - vt2 * sp.tangentMass2;
+                            const f32 maxF = mu * sp.normalImpulse;
+                            const f32 magSq = newT1 * newT1 + newT2 * newT2;
+                            if (magSq > maxF * maxF && magSq > 1.0e-12f) {
+                                const f32 scale = maxF / std::sqrt(magSq);
+                                newT1 *= scale;
+                                newT2 *= scale;
+                            }
+                            const f32 dT1 = newT1 - oldT1;
+                            const f32 dT2 = newT2 - oldT2;
+                            sp.tangentImpulse1 = newT1;
+                            sp.tangentImpulse2 = newT2;
+
+                            const Vec3 P = c.tangent1 * dT1 + c.tangent2 * dT2;
+                            if (c.isDynA) {
+                                bodyA.linearVelocity = bodyA.linearVelocity - P * bodyA.invMass;
+                                bodyA.angularVelocity =
+                                    bodyA.angularVelocity - (bodyA.worldInvInertia * cross(sp.rA, P));
+                            }
+                            if (c.isDynB) {
+                                bodyB.linearVelocity = bodyB.linearVelocity + P * bodyB.invMass;
+                                bodyB.angularVelocity =
+                                    bodyB.angularVelocity + (bodyB.worldInvInertia * cross(sp.rB, P));
+                            }
+                        }
+                        // 2) 법선
+                        {
+                            const Vec3 vA = bodyA.linearVelocity + cross(bodyA.angularVelocity, sp.rA);
+                            const Vec3 vB = bodyB.linearVelocity + cross(bodyB.angularVelocity, sp.rB);
+                            const f32 vn = dot(vB - vA, c.normal);
+                            f32 lambda = -(vn - sp.velocityBias) * sp.normalMass;
+                            const f32 newN = std::max(sp.normalImpulse + lambda, 0.f);
+                            lambda = newN - sp.normalImpulse;
+                            sp.normalImpulse = newN;
+
+                            const Vec3 P = c.normal * lambda;
+                            if (c.isDynA) {
+                                bodyA.linearVelocity = bodyA.linearVelocity - P * bodyA.invMass;
+                                bodyA.angularVelocity =
+                                    bodyA.angularVelocity - (bodyA.worldInvInertia * cross(sp.rA, P));
+                            }
+                            if (c.isDynB) {
+                                bodyB.linearVelocity = bodyB.linearVelocity + P * bodyB.invMass;
+                                bodyB.angularVelocity =
+                                    bodyB.angularVelocity + (bodyB.worldInvInertia * cross(sp.rB, P));
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (settings.splitImpulse && settings.positionIterations > 0) {
+                for (u32 iter = 0; iter < settings.positionIterations; ++iter) {
+                    for (u32 k = cBegin; k < cEnd; ++k) {
+                        const SolverConstraint3D& c = constraints[islandBuilder.islandConstraints[k]];
+                        BodyRecord3D& bodyA = bodyVals[c.bodyDenseA];
+                        BodyRecord3D& bodyB = bodyVals[c.bodyDenseB];
+                        for (u32 pi = 0; pi < c.pointCount; ++pi) {
+                            const auto& sp = c.points[pi];
+                            if (sp.positionBias <= 0.f) {
+                                continue;
+                            }
+                            const Vec3 pvA = bodyA.pseudoLinearVelocity + cross(bodyA.pseudoAngularVelocity, sp.rA);
+                            const Vec3 pvB = bodyB.pseudoLinearVelocity + cross(bodyB.pseudoAngularVelocity, sp.rB);
+                            const f32 pvn = dot(pvB - pvA, c.normal);
+                            const f32 lambda = std::max(0.f, (sp.positionBias - pvn) * sp.normalMass);
+                            const Vec3 P = c.normal * lambda;
+                            if (c.isDynA) {
+                                bodyA.pseudoLinearVelocity = bodyA.pseudoLinearVelocity - P * bodyA.invMass;
+                                bodyA.pseudoAngularVelocity =
+                                    bodyA.pseudoAngularVelocity - (bodyA.worldInvInertia * cross(sp.rA, P));
+                            }
+                            if (c.isDynB) {
+                                bodyB.pseudoLinearVelocity = bodyB.pseudoLinearVelocity + P * bodyB.invMass;
+                                bodyB.pseudoAngularVelocity =
+                                    bodyB.pseudoAngularVelocity + (bodyB.worldInvInertia * cross(sp.rB, P));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     void stepSingle(f32 dt) {
         axiontela::Stopwatch stepSw;
         frameArena.reset();
         pendingCollisionEvents.clear();
         pendingTriggerEvents.clear();
         pendingSleepEvents.clear();
-
         locked = true;
 
-        // 1) 외력 · 중력 적분 (Semi-implicit Euler)
-        axiontela::Stopwatch integSw;
-        for (BodyRecord3D& b : bodies) {
-            b.prevPosition = b.xf.position;
-            b.preStepLinearVelocity = b.linearVelocity;
-            b.preStepAngularVelocity = b.angularVelocity;
-            b.pseudoLinearVelocity = {};
-            b.pseudoAngularVelocity = {};
-            if (!b.active || !b.awake || b.type != BodyType::Dynamic) {
-                b.force = {};
-                b.torque = {};
-                continue;
-            }
-            b.updateWorldInertia();
-            const Vec3 acc = settings.gravity3D * b.gravityScale + b.force * b.invMass;
-            b.linearVelocity = b.linearVelocity + acc * dt;
-            b.angularVelocity = b.angularVelocity + (b.worldInvInertia * b.torque) * dt;
-
-            b.linearVelocity = b.linearVelocity * (1.f / (1.f + b.linearDamping * dt));
-            b.angularVelocity = b.angularVelocity * (1.f / (1.f + b.angularDamping * dt));
-
-            const f32 linSq = lengthSquared(b.linearVelocity);
-            const f32 maxLin = settings.limits.maxLinearSpeed;
-            if (linSq > maxLin * maxLin) {
-                b.linearVelocity = b.linearVelocity * (maxLin / std::sqrt(linSq));
-            }
-            const f32 angSq = lengthSquared(b.angularVelocity);
-            const f32 maxAng = settings.limits.maxAngularSpeed;
-            if (angSq > maxAng * maxAng) {
-                b.angularVelocity = b.angularVelocity * (maxAng / std::sqrt(angSq));
-            }
-            b.applyAxisLocksToVelocity();
-            b.force = {};
-            b.torque = {};
+        auto bodyVals = bodies.values();
+        const usize bodyCount = bodyVals.size();
+        bodyToDense.clear();
+        bodyToDense.reserve(bodyCount);
+        for (u32 i = 0; i < bodyCount; ++i) {
+            bodyToDense.emplace(bodyVals[i].id.toU64(), i);
         }
-        const f64 integrateForceMs = integSw.elapsedMilliseconds();
 
-        // 2) Broad Phase
-        axiontela::Stopwatch bpSw;
-        for (ColliderRecord3D& col : colliders) {
-            const BodyRecord3D* body = bodies.find(col.body);
-            if (!body || !body->active) {
-                continue;
-            }
-            if (body->type != BodyType::Static && body->awake) {
-                syncColliderProxy(col, *body, body->linearVelocity * dt, false);
-            }
-        }
-        broadPhase.computeAllPairs(pairs);
-        std::sort(pairs.begin(), pairs.end(), [](const BroadPhasePair& a, const BroadPhasePair& b) {
-            return a.proxyA < b.proxyA || (a.proxyA == b.proxyA && a.proxyB < b.proxyB);
-        });
-        stats.broadPhaseTimeMs = bpSw.elapsedMilliseconds();
-        stats.broadPhaseProxyCount = broadPhase.proxyCount();
-        stats.broadPhaseCandidateCount = static_cast<u32>(pairs.size());
-
-        // 3) Narrow Phase + Persistent Manifold
-        axiontela::Stopwatch npSw;
-        for (auto& [k, entry] : contactCache) {
-            entry.activeThisStep = false;
-        }
-        manifolds.clear();
+        u32 totalTasks = 0;
+        f64 integrateForceMs = 0.0;
+        f64 bpMs = 0.0;
+        f64 npMs = 0.0;
+        f64 islMs = 0.0;
+        f64 solverMs = 0.0;
+        f64 integratePosMs = 0.0;
         u32 narrowTested = 0;
-
-        for (const BroadPhasePair& pair : pairs) {
-            if (pair.proxyA >= proxyToCollider.size() || pair.proxyB >= proxyToCollider.size()) {
-                continue;
-            }
-            const ColliderRecord3D* colA = colliders.find(proxyToCollider[pair.proxyA]);
-            const ColliderRecord3D* colB = colliders.find(proxyToCollider[pair.proxyB]);
-            if (!colA || !colB || colA->body == colB->body) {
-                continue;
-            }
-            if (!shouldCollide(colA->filter, colB->filter)) {
-                continue;
-            }
-            BodyRecord3D* bodyA = bodies.find(colA->body);
-            BodyRecord3D* bodyB = bodies.find(colB->body);
-            if (!bodyA || !bodyB || !bodyA->active || !bodyB->active) {
-                continue;
-            }
-            const bool isTrigger = colA->isTrigger || colB->isTrigger;
-            if (!isTrigger && bodyA->type != BodyType::Dynamic && bodyB->type != BodyType::Dynamic) {
-                continue;
-            }
-            if (!bodyA->awake && !bodyB->awake) {
-                continue;
-            }
-
-            ++narrowTested;
-            const Transform3 xfA = bodyA->xf * colA->localTransform;
-            const Transform3 xfB = bodyB->xf * colB->localTransform;
-            detail::Manifold3 raw{};
-            collideShapes3D(*colA->shape, xfA, *colB->shape, xfB,
-                            isTrigger ? 0.f : settings.tolerance.speculativeDistance, raw);
-            if (raw.count <= 0) {
-                continue;
-            }
-
-            if (!isTrigger && raw.points[0].separation <= 0.f) {
-                const f32 wakeLin = settings.tolerance.sleepLinearThreshold * 2.f;
-                const f32 wakeLinSq = wakeLin * wakeLin;
-                const f32 wakeAng = settings.tolerance.sleepAngularThreshold * 2.f;
-                const f32 wakeAngSq = wakeAng * wakeAng;
-                const bool aMoving = bodyA->awake && (bodyA->type == BodyType::Kinematic ||
-                                                      lengthSquared(bodyA->preStepLinearVelocity) > wakeLinSq ||
-                                                      lengthSquared(bodyA->preStepAngularVelocity) > wakeAngSq);
-                const bool bMoving = bodyB->awake && (bodyB->type == BodyType::Kinematic ||
-                                                      lengthSquared(bodyB->preStepLinearVelocity) > wakeLinSq ||
-                                                      lengthSquared(bodyB->preStepAngularVelocity) > wakeAngSq);
-                if (bodyA->type == BodyType::Dynamic && !bodyA->awake && bMoving) {
-                    wakeBodyInternal(*bodyA);
-                }
-                if (bodyB->type == BodyType::Dynamic && !bodyB->awake && aMoving) {
-                    wakeBodyInternal(*bodyB);
-                }
-            }
-
-            ContactManifold3D m{};
-            m.bodyA = bodyA->id;
-            m.bodyB = bodyB->id;
-            m.colliderA = colA->id;
-            m.colliderB = colB->id;
-            m.normal = raw.normal;
-            m.pointCount = static_cast<u32>(raw.count);
-            m.isTrigger = isTrigger;
-
-            const CombinedMaterial cm = resolveMaterial3D(settings, colA->material, colB->material);
-            m.friction = cm.dynamicFriction;
-            m.staticFriction = cm.staticFriction;
-            m.restitution = cm.restitution;
-            m.surfaceVelocity = xfB.rotateVec(colB->material.surfaceVelocity) - xfA.rotateVec(colA->material.surfaceVelocity);
-
-            const ContactPairKey key = makeContactPairKey(colA->id.toU64(), colB->id.toU64());
-            auto cacheIt = contactCache.find(key);
-            const bool existed = (cacheIt != contactCache.end());
-            m.lifetime = existed ? (cacheIt->second.manifold.lifetime + 1) : 1;
-
-            for (u32 i = 0; i < m.pointCount; ++i) {
-                ContactPoint3D& dst = m.points[i];
-                dst.worldPointA = raw.points[i].pointA;
-                dst.worldPointB = raw.points[i].pointB;
-                dst.localPointA = bodyA->xf.applyInverse(dst.worldPointA);
-                dst.localPointB = bodyB->xf.applyInverse(dst.worldPointB);
-                dst.separation = raw.points[i].separation;
-                dst.featureId = raw.points[i].feature;
-
-                if (existed && settings.warmStarting) {
-                    const ContactManifold3D& prev = cacheIt->second.manifold;
-                    const f32 breakSq = settings.tolerance.contactBreakThreshold * settings.tolerance.contactBreakThreshold;
-                    for (u32 j = 0; j < prev.pointCount; ++j) {
-                        const bool sameFeat = (prev.points[j].featureId != 0 && prev.points[j].featureId == dst.featureId);
-                        const bool closePos = lengthSquared(prev.points[j].localPointA - dst.localPointA) <= breakSq;
-                        if (sameFeat || closePos) {
-                            dst.normalImpulse = prev.points[j].normalImpulse;
-                            dst.tangentImpulse1 = prev.points[j].tangentImpulse1;
-                            dst.tangentImpulse2 = prev.points[j].tangentImpulse2;
-                            break;
-                        }
-                    }
-                }
-            }
-
-            if (existed) {
-                cacheIt->second.manifold = m;
-                cacheIt->second.activeThisStep = true;
-            } else {
-                contactCache.emplace(key, CachedContact3D{m, true});
-            }
-            manifolds.push_back(m);
-        }
-        stats.narrowPhaseTimeMs = npSw.elapsedMilliseconds();
-        stats.narrowPhasePairCount = narrowTested;
-
-        // 4) Sequential Impulse Solver 3D
-        axiontela::Stopwatch solverSw;
-        const f32 invDt = dt > 0.f ? (1.f / dt) : 0.f;
-        const usize constraintCount = manifolds.size();
-        SolverConstraint3D* constraints =
-            constraintCount > 0 ? frameArena.allocateArray<SolverConstraint3D>(constraintCount) : nullptr;
+        SolverConstraint3D* constraints = nullptr;
         u32 activeConstraints = 0;
 
-        for (usize mi = 0; mi < manifolds.size(); ++mi) {
-            const ContactManifold3D& m = manifolds[mi];
-            if (m.isTrigger || m.pointCount == 0 || constraints == nullptr) {
-                continue;
-            }
-            BodyRecord3D* bodyA = bodies.find(m.bodyA);
-            BodyRecord3D* bodyB = bodies.find(m.bodyB);
-            if (!bodyA || !bodyB) {
-                continue;
-            }
-            SolverConstraint3D& c = constraints[activeConstraints++];
-            c = SolverConstraint3D{};
-            c.manifoldIndex = static_cast<u32>(mi);
-            c.bodyA = m.bodyA;
-            c.bodyB = m.bodyB;
-            c.normal = m.normal;
-            orthonormalBasis(m.normal, c.tangent1, c.tangent2);
-            c.friction = m.friction;
-            c.staticFriction = m.staticFriction;
-            c.restitution = m.restitution;
-            c.surfaceVelocity = m.surfaceVelocity;
-            c.pointCount = m.pointCount;
-
-            const Vec3 comA = bodyA->worldCom();
-            const Vec3 comB = bodyB->worldCom();
-
-            auto effMassAlong = [&](Vec3 rA, Vec3 rB, Vec3 axis) noexcept -> f32 {
-                const Vec3 rnA = cross(rA, axis);
-                const Vec3 rnB = cross(rB, axis);
-                const f32 k = bodyA->invMass + bodyB->invMass + dot(bodyA->worldInvInertia * rnA, rnA) +
-                              dot(bodyB->worldInvInertia * rnB, rnB);
-                return k > 1.0e-10f ? (1.f / k) : 0.f;
-            };
-
-            for (u32 pi = 0; pi < m.pointCount; ++pi) {
-                const ContactPoint3D& cp = m.points[pi];
-                auto& sp = c.points[pi];
-                const Vec3 mid = (cp.worldPointA + cp.worldPointB) * 0.5f;
-                sp.rA = mid - comA;
-                sp.rB = mid - comB;
-                sp.separation = cp.separation;
-                sp.normalImpulse = settings.warmStarting ? cp.normalImpulse : 0.f;
-                sp.tangentImpulse1 = settings.warmStarting ? cp.tangentImpulse1 : 0.f;
-                sp.tangentImpulse2 = settings.warmStarting ? cp.tangentImpulse2 : 0.f;
-
-                sp.normalMass = effMassAlong(sp.rA, sp.rB, c.normal);
-                sp.tangentMass1 = effMassAlong(sp.rA, sp.rB, c.tangent1);
-                sp.tangentMass2 = effMassAlong(sp.rA, sp.rB, c.tangent2);
-
-                const Vec3 vA = bodyA->linearVelocity + cross(bodyA->angularVelocity, sp.rA);
-                const Vec3 vB = bodyB->linearVelocity + cross(bodyB->angularVelocity, sp.rB);
-                const f32 vn = dot(vB - vA, c.normal);
-                sp.velocityBias = 0.f;
-                if (vn < -settings.tolerance.restitutionThreshold) {
-                    sp.velocityBias = -c.restitution * vn;
-                }
-                if (sp.separation > settings.tolerance.linearSlop) {
-                    sp.velocityBias = -(sp.separation - settings.tolerance.linearSlop) * invDt;
-                    sp.positionBias = 0.f;
-                } else {
-                    const f32 pen = std::max(0.f, -sp.separation - settings.tolerance.linearSlop);
-                    const f32 corr = std::min(settings.tolerance.baumgarteFactor * pen,
-                                              settings.tolerance.maxLinearCorrection) *
-                                     invDt;
-                    if (settings.splitImpulse) {
-                        sp.positionBias = corr;
-                    } else {
-                        sp.velocityBias = std::max(sp.velocityBias, corr);
-                        sp.positionBias = 0.f;
-                    }
-                }
-
-                if (settings.warmStarting &&
-                    (sp.normalImpulse != 0.f || sp.tangentImpulse1 != 0.f || sp.tangentImpulse2 != 0.f)) {
-                    const Vec3 P = c.normal * sp.normalImpulse + c.tangent1 * sp.tangentImpulse1 +
-                                   c.tangent2 * sp.tangentImpulse2;
-                    bodyA->linearVelocity = bodyA->linearVelocity - P * bodyA->invMass;
-                    bodyA->angularVelocity = bodyA->angularVelocity - (bodyA->worldInvInertia * cross(sp.rA, P));
-                    bodyB->linearVelocity = bodyB->linearVelocity + P * bodyB->invMass;
-                    bodyB->angularVelocity = bodyB->angularVelocity + (bodyB->worldInvInertia * cross(sp.rB, P));
-                }
-            }
-        }
-
-        // 속도 솔버 반복
-        for (u32 iter = 0; iter < settings.velocityIterations; ++iter) {
-            for (u32 ci = 0; ci < activeConstraints; ++ci) {
-                SolverConstraint3D& c = constraints[ci];
-                BodyRecord3D* bodyA = bodies.find(c.bodyA);
-                BodyRecord3D* bodyB = bodies.find(c.bodyB);
-                if (!bodyA || !bodyB) {
-                    continue;
-                }
-                for (u32 pi = 0; pi < c.pointCount; ++pi) {
-                    auto& sp = c.points[pi];
-                    // 1) 2축 마찰 (Coulomb 원뿔 클램핑)
-                    {
-                        const Vec3 vA = bodyA->linearVelocity + cross(bodyA->angularVelocity, sp.rA);
-                        const Vec3 vB = bodyB->linearVelocity + cross(bodyB->angularVelocity, sp.rB);
-                        const Vec3 rv = (vB - vA) - c.surfaceVelocity;
-                        const f32 vt1 = dot(rv, c.tangent1);
-                        const f32 vt2 = dot(rv, c.tangent2);
-                        const f32 slipSpeed = std::sqrt(vt1 * vt1 + vt2 * vt2);
-                        const f32 mu = (slipSpeed < settings.tolerance.staticFrictionSpeed) ? c.staticFriction
-                                                                                            : c.friction;
-
-                        f32 oldT1 = sp.tangentImpulse1;
-                        f32 oldT2 = sp.tangentImpulse2;
-                        f32 newT1 = oldT1 - vt1 * sp.tangentMass1;
-                        f32 newT2 = oldT2 - vt2 * sp.tangentMass2;
-                        const f32 maxF = mu * sp.normalImpulse;
-                        const f32 magSq = newT1 * newT1 + newT2 * newT2;
-                        if (magSq > maxF * maxF && magSq > 1.0e-12f) {
-                            const f32 scale = maxF / std::sqrt(magSq);
-                            newT1 *= scale;
-                            newT2 *= scale;
-                        }
-                        const f32 dT1 = newT1 - oldT1;
-                        const f32 dT2 = newT2 - oldT2;
-                        sp.tangentImpulse1 = newT1;
-                        sp.tangentImpulse2 = newT2;
-
-                        const Vec3 P = c.tangent1 * dT1 + c.tangent2 * dT2;
-                        bodyA->linearVelocity = bodyA->linearVelocity - P * bodyA->invMass;
-                        bodyA->angularVelocity = bodyA->angularVelocity - (bodyA->worldInvInertia * cross(sp.rA, P));
-                        bodyB->linearVelocity = bodyB->linearVelocity + P * bodyB->invMass;
-                        bodyB->angularVelocity = bodyB->angularVelocity + (bodyB->worldInvInertia * cross(sp.rB, P));
-                    }
-                    // 2) 법선 충격량
-                    {
-                        const Vec3 vA = bodyA->linearVelocity + cross(bodyA->angularVelocity, sp.rA);
-                        const Vec3 vB = bodyB->linearVelocity + cross(bodyB->angularVelocity, sp.rB);
-                        const f32 vn = dot(vB - vA, c.normal);
-                        f32 lambda = -(vn - sp.velocityBias) * sp.normalMass;
-                        const f32 newN = std::max(sp.normalImpulse + lambda, 0.f);
-                        lambda = newN - sp.normalImpulse;
-                        sp.normalImpulse = newN;
-
-                        const Vec3 P = c.normal * lambda;
-                        bodyA->linearVelocity = bodyA->linearVelocity - P * bodyA->invMass;
-                        bodyA->angularVelocity = bodyA->angularVelocity - (bodyA->worldInvInertia * cross(sp.rA, P));
-                        bodyB->linearVelocity = bodyB->linearVelocity + P * bodyB->invMass;
-                        bodyB->angularVelocity = bodyB->angularVelocity + (bodyB->worldInvInertia * cross(sp.rB, P));
-                    }
-                }
-            }
-        }
-
-        // Split Impulse 위치 보정
-        if (settings.splitImpulse && settings.positionIterations > 0) {
-            for (u32 iter = 0; iter < settings.positionIterations; ++iter) {
-                for (u32 ci = 0; ci < activeConstraints; ++ci) {
-                    SolverConstraint3D& c = constraints[ci];
-                    BodyRecord3D* bodyA = bodies.find(c.bodyA);
-                    BodyRecord3D* bodyB = bodies.find(c.bodyB);
-                    if (!bodyA || !bodyB) {
+        auto stageIntegrateForces = [&]() {
+            axiontela::Stopwatch sw;
+            auto runRange = [&](usize bIdx, usize eIdx) {
+                for (usize i = bIdx; i < eIdx; ++i) {
+                    BodyRecord3D& b = bodyVals[i];
+                    b.prevPosition = b.xf.position;
+                    b.preStepLinearVelocity = b.linearVelocity;
+                    b.preStepAngularVelocity = b.angularVelocity;
+                    b.pseudoLinearVelocity = {};
+                    b.pseudoAngularVelocity = {};
+                    if (!b.active || !b.awake || b.type != BodyType::Dynamic) {
+                        b.force = {};
+                        b.torque = {};
                         continue;
                     }
-                    for (u32 pi = 0; pi < c.pointCount; ++pi) {
-                        const auto& sp = c.points[pi];
-                        if (sp.positionBias <= 0.f) {
-                            continue;
-                        }
-                        const Vec3 pvA = bodyA->pseudoLinearVelocity + cross(bodyA->pseudoAngularVelocity, sp.rA);
-                        const Vec3 pvB = bodyB->pseudoLinearVelocity + cross(bodyB->pseudoAngularVelocity, sp.rB);
-                        const f32 pvn = dot(pvB - pvA, c.normal);
-                        const f32 lambda = std::max(0.f, (sp.positionBias - pvn) * sp.normalMass);
-                        const Vec3 P = c.normal * lambda;
-                        bodyA->pseudoLinearVelocity = bodyA->pseudoLinearVelocity - P * bodyA->invMass;
-                        bodyA->pseudoAngularVelocity =
-                            bodyA->pseudoAngularVelocity - (bodyA->worldInvInertia * cross(sp.rA, P));
-                        bodyB->pseudoLinearVelocity = bodyB->pseudoLinearVelocity + P * bodyB->invMass;
-                        bodyB->pseudoAngularVelocity =
-                            bodyB->pseudoAngularVelocity + (bodyB->worldInvInertia * cross(sp.rB, P));
-                    }
-                }
-            }
-        }
-
-        for (u32 ci = 0; ci < activeConstraints; ++ci) {
-            const SolverConstraint3D& c = constraints[ci];
-            ContactManifold3D& m = manifolds[c.manifoldIndex];
-            for (u32 pi = 0; pi < c.pointCount; ++pi) {
-                m.points[pi].normalImpulse = c.points[pi].normalImpulse;
-                m.points[pi].tangentImpulse1 = c.points[pi].tangentImpulse1;
-                m.points[pi].tangentImpulse2 = c.points[pi].tangentImpulse2;
-            }
-            const ContactPairKey key = makeContactPairKey(m.colliderA.toU64(), m.colliderB.toU64());
-            if (auto it = contactCache.find(key); it != contactCache.end()) {
-                it->second.manifold = m;
-            }
-        }
-        stats.solverTimeMs = solverSw.elapsedMilliseconds();
-        stats.constraintCount = activeConstraints;
-        stats.solverIterations = settings.velocityIterations;
-
-        // 5) 위치 · 회전 적분 + 수면 판정
-        integSw.restart();
-        u32 staticCnt = 0, kinCnt = 0, dynCnt = 0, activeCnt = 0, sleepCnt = 0;
-        for (BodyRecord3D& b : bodies) {
-            if (b.type == BodyType::Static) {
-                ++staticCnt;
-            } else if (b.type == BodyType::Kinematic) {
-                ++kinCnt;
-            } else {
-                ++dynCnt;
-            }
-            if (!b.active) {
-                continue;
-            }
-            if (b.type == BodyType::Kinematic) {
-                b.xf.position = b.xf.position + b.linearVelocity * dt;
-                b.xf.rotation = integrateRotation(b.xf.rotation, b.angularVelocity, dt);
-                ++activeCnt;
-            } else if (b.type == BodyType::Dynamic) {
-                if (b.awake) {
-                    b.applyAxisLocksToVelocity();
-                    const Vec3 totalLin = b.linearVelocity + b.pseudoLinearVelocity;
-                    const Vec3 totalAng = b.angularVelocity + b.pseudoAngularVelocity;
-                    const Vec3 oldWorldCom = b.worldCom();
-                    b.xf.rotation = integrateRotation(b.xf.rotation, totalAng, dt);
-                    const Vec3 newWorldCom = oldWorldCom + totalLin * dt;
-                    b.xf.position = newWorldCom - b.xf.rotateVec(b.localCom);
                     b.updateWorldInertia();
+                    const Vec3 acc = settings.gravity3D * b.gravityScale + b.force * b.invMass;
+                    b.linearVelocity = b.linearVelocity + acc * dt;
+                    b.angularVelocity = b.angularVelocity + (b.worldInvInertia * b.torque) * dt;
+                    b.linearVelocity = b.linearVelocity * (1.f / (1.f + b.linearDamping * dt));
+                    b.angularVelocity = b.angularVelocity * (1.f / (1.f + b.angularDamping * dt));
 
-                    if (settings.allowSleeping && b.allowSleep) {
-                        const f32 linSq = lengthSquared(b.linearVelocity);
-                        const f32 angSq = lengthSquared(b.angularVelocity);
-                        if (linSq <= settings.tolerance.sleepLinearThreshold * settings.tolerance.sleepLinearThreshold &&
-                            angSq <= settings.tolerance.sleepAngularThreshold * settings.tolerance.sleepAngularThreshold) {
-                            b.sleepTimer += dt;
+                    const f32 linSq = lengthSquared(b.linearVelocity);
+                    const f32 maxLin = settings.limits.maxLinearSpeed;
+                    if (linSq > maxLin * maxLin) {
+                        b.linearVelocity = b.linearVelocity * (maxLin / std::sqrt(linSq));
+                    }
+                    const f32 angSq = lengthSquared(b.angularVelocity);
+                    const f32 maxAng = settings.limits.maxAngularSpeed;
+                    if (angSq > maxAng * maxAng) {
+                        b.angularVelocity = b.angularVelocity * (maxAng / std::sqrt(angSq));
+                    }
+                    b.applyAxisLocksToVelocity();
+                    b.force = {};
+                    b.torque = {};
+                }
+            };
+            if (canRunParallel(bodyCount, 256)) {
+                axiontela::parallelFor(jobSystem.get(), bodyCount, 128, runRange);
+                totalTasks += jobSystem->workerCount() + 1;
+            } else {
+                runRange(0, bodyCount);
+                ++totalTasks;
+            }
+            integrateForceMs = sw.elapsedMilliseconds();
+        };
+
+        auto stageBroadPhase = [&]() {
+            axiontela::Stopwatch sw;
+            for (ColliderRecord3D& col : colliders) {
+                const BodyRecord3D* body = bodies.find(col.body);
+                if (!body || !body->active) {
+                    continue;
+                }
+                if (body->type != BodyType::Static && body->awake) {
+                    syncColliderProxy(col, *body, body->linearVelocity * dt, false);
+                }
+            }
+
+            broadPhase.collectLeaves(bpLeaves);
+            if (canRunParallel(bpLeaves.size(), 256)) {
+                const usize chunks =
+                    std::min<usize>(static_cast<usize>(jobSystem->workerCount()) + 1, bpLeaves.size() / 64);
+                const usize per = (bpLeaves.size() + chunks - 1) / chunks;
+                chunkPairs.resize(chunks);
+                axiontela::parallelFor(jobSystem.get(), chunks, 1, [&](usize cb, usize ce) {
+                    for (usize c = cb; c < ce; ++c) {
+                        const usize lo = c * per;
+                        const usize hi = std::min(bpLeaves.size(), lo + per);
+                        if (lo < hi) {
+                            broadPhase.computePairsForLeafRange(std::span<const i32>(bpLeaves.data() + lo, hi - lo),
+                                                                chunkPairs[c]);
                         } else {
-                            b.sleepTimer = 0.f;
+                            chunkPairs[c].clear();
                         }
-                    } else {
-                        b.sleepTimer = 0.f;
+                    }
+                });
+                pairs.clear();
+                usize total = 0;
+                for (usize c = 0; c < chunks; ++c) {
+                    total += chunkPairs[c].size();
+                }
+                pairs.reserve(total);
+                for (usize c = 0; c < chunks; ++c) {
+                    pairs.insert(pairs.end(), chunkPairs[c].begin(), chunkPairs[c].end());
+                }
+                totalTasks += static_cast<u32>(chunks);
+            } else {
+                broadPhase.computeAllPairs(pairs);
+                ++totalTasks;
+            }
+
+            std::sort(pairs.begin(), pairs.end(), [](const BroadPhasePair& a, const BroadPhasePair& b) {
+                return a.proxyA < b.proxyA || (a.proxyA == b.proxyA && a.proxyB < b.proxyB);
+            });
+            bpMs = sw.elapsedMilliseconds();
+        };
+
+        auto stageNarrowPhase = [&]() {
+            axiontela::Stopwatch sw;
+            const usize pairCount = pairs.size();
+            narrowResults.resize(pairCount);
+
+            auto evalRange = [&](usize bIdx, usize eIdx) {
+                for (usize i = bIdx; i < eIdx; ++i) {
+                    NarrowResult3D& nr = narrowResults[i];
+                    nr.valid = false;
+                    const BroadPhasePair& pair = pairs[i];
+                    if (pair.proxyA >= proxyToCollider.size() || pair.proxyB >= proxyToCollider.size()) {
+                        continue;
+                    }
+                    const ColliderRecord3D* colA = colliders.find(proxyToCollider[pair.proxyA]);
+                    const ColliderRecord3D* colB = colliders.find(proxyToCollider[pair.proxyB]);
+                    if (!colA || !colB || colA->body == colB->body) {
+                        continue;
+                    }
+                    if (!shouldCollide(colA->filter, colB->filter)) {
+                        continue;
+                    }
+                    const auto itA = bodyToDense.find(colA->body.toU64());
+                    const auto itB = bodyToDense.find(colB->body.toU64());
+                    if (itA == bodyToDense.end() || itB == bodyToDense.end()) {
+                        continue;
+                    }
+                    const BodyRecord3D& bodyA = bodyVals[itA->second];
+                    const BodyRecord3D& bodyB = bodyVals[itB->second];
+                    if (!bodyA.active || !bodyB.active) {
+                        continue;
+                    }
+                    const bool isTrigger = colA->isTrigger || colB->isTrigger;
+                    if (!isTrigger && bodyA.type != BodyType::Dynamic && bodyB.type != BodyType::Dynamic) {
+                        continue;
+                    }
+                    if (!bodyA.awake && !bodyB.awake) {
+                        continue;
+                    }
+                    const Transform3 xfA = bodyA.xf * colA->localTransform;
+                    const Transform3 xfB = bodyB.xf * colB->localTransform;
+                    nr.raw.count = 0;
+                    collideShapes3D(*colA->shape, xfA, *colB->shape, xfB,
+                                    isTrigger ? 0.f : settings.tolerance.speculativeDistance, nr.raw);
+                    if (nr.raw.count > 0) {
+                        nr.valid = true;
+                        nr.isTrigger = isTrigger;
+                        nr.bodyDenseA = itA->second;
+                        nr.bodyDenseB = itB->second;
+                        nr.colliderA = colA->id;
+                        nr.colliderB = colB->id;
+                        nr.matA = colA->material;
+                        nr.matB = colB->material;
+                        nr.xfA = xfA;
+                        nr.xfB = xfB;
                     }
                 }
-            }
-        }
-
-        // Island 단위 수면 판정: 접촉으로 연결된 Dynamic Body 집합 전체가 수면 조건을 만족할 때만 함께 수면
-        if (settings.allowSleeping && !bodies.empty()) {
-            auto bodyVals = bodies.values();
-            std::unordered_map<u64, u32> bodyToDense;
-            bodyToDense.reserve(bodyVals.size());
-            for (u32 i = 0; i < bodyVals.size(); ++i) {
-                bodyToDense.emplace(bodyVals[i].id.toU64(), i);
-            }
-            std::vector<u32> parent(bodyVals.size());
-            for (u32 i = 0; i < bodyVals.size(); ++i) {
-                parent[i] = i;
-            }
-            auto findRoot = [&](u32 x) {
-                while (parent[x] != x) {
-                    parent[x] = parent[parent[x]];
-                    x = parent[x];
-                }
-                return x;
             };
-            for (const ContactManifold3D& m : manifolds) {
-                if (m.isTrigger) {
+
+            if (canRunParallel(pairCount, 64)) {
+                axiontela::parallelFor(jobSystem.get(), pairCount, 32, evalRange);
+                totalTasks += jobSystem->workerCount() + 1;
+            } else {
+                evalRange(0, pairCount);
+                ++totalTasks;
+            }
+
+            for (auto& [k, entry] : contactCache) {
+                entry.activeThisStep = false;
+            }
+            manifolds.clear();
+            narrowTested = static_cast<u32>(pairCount);
+
+            for (usize i = 0; i < pairCount; ++i) {
+                const NarrowResult3D& nr = narrowResults[i];
+                if (!nr.valid) {
+                    continue;
+                }
+                BodyRecord3D& bodyA = bodyVals[nr.bodyDenseA];
+                BodyRecord3D& bodyB = bodyVals[nr.bodyDenseB];
+
+                if (!nr.isTrigger && nr.raw.points[0].separation <= 0.f) {
+                    const f32 wakeLin = settings.tolerance.sleepLinearThreshold * 2.f;
+                    const f32 wakeLinSq = wakeLin * wakeLin;
+                    const f32 wakeAng = settings.tolerance.sleepAngularThreshold * 2.f;
+                    const f32 wakeAngSq = wakeAng * wakeAng;
+                    const bool aMoving = bodyA.awake && (bodyA.type == BodyType::Kinematic ||
+                                                         lengthSquared(bodyA.preStepLinearVelocity) > wakeLinSq ||
+                                                         lengthSquared(bodyA.preStepAngularVelocity) > wakeAngSq);
+                    const bool bMoving = bodyB.awake && (bodyB.type == BodyType::Kinematic ||
+                                                         lengthSquared(bodyB.preStepLinearVelocity) > wakeLinSq ||
+                                                         lengthSquared(bodyB.preStepAngularVelocity) > wakeAngSq);
+                    if (bodyA.type == BodyType::Dynamic && !bodyA.awake && bMoving) {
+                        wakeBodyInternal(bodyA);
+                    }
+                    if (bodyB.type == BodyType::Dynamic && !bodyB.awake && aMoving) {
+                        wakeBodyInternal(bodyB);
+                    }
+                }
+
+                ContactManifold3D m{};
+                m.bodyA = bodyA.id;
+                m.bodyB = bodyB.id;
+                m.colliderA = nr.colliderA;
+                m.colliderB = nr.colliderB;
+                m.normal = nr.raw.normal;
+                m.pointCount = static_cast<u32>(nr.raw.count);
+                m.isTrigger = nr.isTrigger;
+
+                const CombinedMaterial cm = resolveMaterial3D(settings, nr.matA, nr.matB);
+                m.friction = cm.dynamicFriction;
+                m.staticFriction = cm.staticFriction;
+                m.restitution = cm.restitution;
+                m.surfaceVelocity =
+                    nr.xfB.rotateVec(nr.matB.surfaceVelocity) - nr.xfA.rotateVec(nr.matA.surfaceVelocity);
+
+                const ContactPairKey key = makeContactPairKey(nr.colliderA.toU64(), nr.colliderB.toU64());
+                auto cacheIt = contactCache.find(key);
+                const bool existed = (cacheIt != contactCache.end());
+                m.lifetime = existed ? (cacheIt->second.manifold.lifetime + 1) : 1;
+
+                for (u32 pi = 0; pi < m.pointCount; ++pi) {
+                    ContactPoint3D& dst = m.points[pi];
+                    dst.worldPointA = nr.raw.points[pi].pointA;
+                    dst.worldPointB = nr.raw.points[pi].pointB;
+                    dst.localPointA = bodyA.xf.applyInverse(dst.worldPointA);
+                    dst.localPointB = bodyB.xf.applyInverse(dst.worldPointB);
+                    dst.separation = nr.raw.points[pi].separation;
+                    dst.featureId = nr.raw.points[pi].feature;
+
+                    if (existed && settings.warmStarting) {
+                        const ContactManifold3D& prev = cacheIt->second.manifold;
+                        const f32 breakSq =
+                            settings.tolerance.contactBreakThreshold * settings.tolerance.contactBreakThreshold;
+                        for (u32 j = 0; j < prev.pointCount; ++j) {
+                            const bool sameFeat =
+                                (prev.points[j].featureId != 0 && prev.points[j].featureId == dst.featureId);
+                            const bool closePos = lengthSquared(prev.points[j].localPointA - dst.localPointA) <= breakSq;
+                            if (sameFeat || closePos) {
+                                dst.normalImpulse = prev.points[j].normalImpulse;
+                                dst.tangentImpulse1 = prev.points[j].tangentImpulse1;
+                                dst.tangentImpulse2 = prev.points[j].tangentImpulse2;
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                if (existed) {
+                    cacheIt->second.manifold = m;
+                    cacheIt->second.activeThisStep = true;
+                } else {
+                    contactCache.emplace(key, CachedContact3D{m, true});
+                }
+                manifolds.push_back(m);
+            }
+            npMs = sw.elapsedMilliseconds();
+        };
+
+        auto stageIslandsAndSolve = [&]() {
+            axiontela::Stopwatch islSw;
+            const f32 invDt = dt > 0.f ? (1.f / dt) : 0.f;
+            const usize mCount = manifolds.size();
+            constraints = mCount > 0 ? frameArena.allocateArray<SolverConstraint3D>(mCount) : nullptr;
+            activeConstraints = 0;
+
+            for (usize mi = 0; mi < mCount; ++mi) {
+                const ContactManifold3D& m = manifolds[mi];
+                if (m.isTrigger || m.pointCount == 0 || constraints == nullptr) {
                     continue;
                 }
                 const auto itA = bodyToDense.find(m.bodyA.toU64());
@@ -1061,66 +1091,226 @@ struct PhysicsWorld3D::Impl {
                 if (itA == bodyToDense.end() || itB == bodyToDense.end()) {
                     continue;
                 }
-                const u32 ia = itA->second;
-                const u32 ib = itB->second;
-                if (bodyVals[ia].type == BodyType::Dynamic && bodyVals[ib].type == BodyType::Dynamic) {
-                    const u32 ra = findRoot(ia);
-                    const u32 rb = findRoot(ib);
-                    if (ra != rb) {
-                        parent[rb] = ra;
+                const BodyRecord3D& bodyA = bodyVals[itA->second];
+                const BodyRecord3D& bodyB = bodyVals[itB->second];
+
+                SolverConstraint3D& c = constraints[activeConstraints++];
+                c = SolverConstraint3D{};
+                c.manifoldIndex = static_cast<u32>(mi);
+                c.bodyDenseA = itA->second;
+                c.bodyDenseB = itB->second;
+                c.isDynA = (bodyA.type == BodyType::Dynamic);
+                c.isDynB = (bodyB.type == BodyType::Dynamic);
+                c.normal = m.normal;
+                orthonormalBasis(m.normal, c.tangent1, c.tangent2);
+                c.friction = m.friction;
+                c.staticFriction = m.staticFriction;
+                c.restitution = m.restitution;
+                c.surfaceVelocity = m.surfaceVelocity;
+                c.pointCount = m.pointCount;
+
+                const Vec3 comA = bodyA.worldCom();
+                const Vec3 comB = bodyB.worldCom();
+                auto effMassAlong = [&](Vec3 rA, Vec3 rB, Vec3 axis) noexcept -> f32 {
+                    const Vec3 rnA = cross(rA, axis);
+                    const Vec3 rnB = cross(rB, axis);
+                    const f32 k = bodyA.invMass + bodyB.invMass + dot(bodyA.worldInvInertia * rnA, rnA) +
+                                  dot(bodyB.worldInvInertia * rnB, rnB);
+                    return k > 1.0e-10f ? (1.f / k) : 0.f;
+                };
+
+                for (u32 pi = 0; pi < m.pointCount; ++pi) {
+                    const ContactPoint3D& cp = m.points[pi];
+                    auto& sp = c.points[pi];
+                    const Vec3 mid = (cp.worldPointA + cp.worldPointB) * 0.5f;
+                    sp.rA = mid - comA;
+                    sp.rB = mid - comB;
+                    sp.separation = cp.separation;
+                    sp.normalImpulse = settings.warmStarting ? cp.normalImpulse : 0.f;
+                    sp.tangentImpulse1 = settings.warmStarting ? cp.tangentImpulse1 : 0.f;
+                    sp.tangentImpulse2 = settings.warmStarting ? cp.tangentImpulse2 : 0.f;
+
+                    sp.normalMass = effMassAlong(sp.rA, sp.rB, c.normal);
+                    sp.tangentMass1 = effMassAlong(sp.rA, sp.rB, c.tangent1);
+                    sp.tangentMass2 = effMassAlong(sp.rA, sp.rB, c.tangent2);
+
+                    const Vec3 vA = bodyA.linearVelocity + cross(bodyA.angularVelocity, sp.rA);
+                    const Vec3 vB = bodyB.linearVelocity + cross(bodyB.angularVelocity, sp.rB);
+                    const f32 vn = dot(vB - vA, c.normal);
+                    sp.velocityBias = 0.f;
+                    if (vn < -settings.tolerance.restitutionThreshold) {
+                        sp.velocityBias = -c.restitution * vn;
+                    }
+                    if (sp.separation > settings.tolerance.linearSlop) {
+                        sp.velocityBias = -(sp.separation - settings.tolerance.linearSlop) * invDt;
+                        sp.positionBias = 0.f;
+                    } else {
+                        const f32 pen = std::max(0.f, -sp.separation - settings.tolerance.linearSlop);
+                        const f32 corr = std::min(settings.tolerance.baumgarteFactor * pen,
+                                                  settings.tolerance.maxLinearCorrection) *
+                                         invDt;
+                        if (settings.splitImpulse) {
+                            sp.positionBias = corr;
+                        } else {
+                            sp.velocityBias = std::max(sp.velocityBias, corr);
+                            sp.positionBias = 0.f;
+                        }
                     }
                 }
             }
-            std::vector<f32> minSleepTime(bodyVals.size(), kMaxFloat);
-            std::vector<bool> canSleep(bodyVals.size(), true);
-            for (u32 i = 0; i < bodyVals.size(); ++i) {
-                const BodyRecord3D& b = bodyVals[i];
-                if (!b.active || b.type != BodyType::Dynamic) {
-                    continue;
-                }
-                const u32 r = findRoot(i);
-                if (!b.allowSleep) {
-                    canSleep[r] = false;
-                }
-                if (b.awake) {
-                    minSleepTime[r] = std::min(minSleepTime[r], b.sleepTimer);
-                }
-            }
-            for (u32 i = 0; i < bodyVals.size(); ++i) {
-                BodyRecord3D& b = bodyVals[i];
-                if (!b.active || b.type != BodyType::Dynamic || !b.awake) {
-                    continue;
-                }
-                const u32 r = findRoot(i);
-                if (canSleep[r] && minSleepTime[r] >= settings.tolerance.sleepTimeThreshold) {
-                    b.awake = false;
-                    b.linearVelocity = {};
-                    b.angularVelocity = {};
-                    pendingSleepEvents.push_back({BodySleepEventKind::Sleep, b.id});
-                }
-            }
-        }
 
-        for (const BodyRecord3D& b : bodies) {
-            if (!b.active || b.type != BodyType::Dynamic) {
-                continue;
-            }
-            if (b.awake) {
-                ++activeCnt;
+            struct Endpoint {
+                u32 idxA;
+                u32 idxB;
+                bool isDynA;
+                bool isDynB;
+            };
+            islandBuilder.build(
+                static_cast<u32>(bodyCount), activeConstraints,
+                [&](u32 bi) noexcept { return bodyVals[bi].active && bodyVals[bi].type == BodyType::Dynamic; },
+                [&](u32 ci) noexcept {
+                    return Endpoint{constraints[ci].bodyDenseA, constraints[ci].bodyDenseB, constraints[ci].isDynA,
+                                    constraints[ci].isDynB};
+                },
+                24u);
+            islMs = islSw.elapsedMilliseconds();
+
+            axiontela::Stopwatch solvSw;
+            const usize batchCount = islandBuilder.batches.size();
+            if (canRunParallel(batchCount, 2)) {
+                axiontela::parallelFor(jobSystem.get(), batchCount, 1, [&](usize bIdx, usize eIdx) {
+                    for (usize bi = bIdx; bi < eIdx; ++bi) {
+                        solveIslandBatch(static_cast<u32>(bi), constraints, bodyVals);
+                    }
+                });
+                totalTasks += static_cast<u32>(batchCount);
             } else {
-                ++sleepCnt;
+                for (usize bi = 0; bi < batchCount; ++bi) {
+                    solveIslandBatch(static_cast<u32>(bi), constraints, bodyVals);
+                }
+                ++totalTasks;
             }
-        }
-        for (ColliderRecord3D& col : colliders) {
-            const BodyRecord3D* body = bodies.find(col.body);
-            if (!body || !body->active || body->type == BodyType::Static) {
-                continue;
-            }
-            syncColliderProxy(col, *body, body->xf.position - body->prevPosition, false);
-        }
-        stats.integrateTimeMs = integrateForceMs + integSw.elapsedMilliseconds();
 
-        // 6) 이벤트 수집 및 캐시 정리
+            for (u32 ci = 0; ci < activeConstraints; ++ci) {
+                const SolverConstraint3D& c = constraints[ci];
+                ContactManifold3D& m = manifolds[c.manifoldIndex];
+                for (u32 pi = 0; pi < c.pointCount; ++pi) {
+                    m.points[pi].normalImpulse = c.points[pi].normalImpulse;
+                    m.points[pi].tangentImpulse1 = c.points[pi].tangentImpulse1;
+                    m.points[pi].tangentImpulse2 = c.points[pi].tangentImpulse2;
+                }
+                const ContactPairKey key = makeContactPairKey(m.colliderA.toU64(), m.colliderB.toU64());
+                if (auto it = contactCache.find(key); it != contactCache.end()) {
+                    it->second.manifold = m;
+                }
+            }
+            solverMs = solvSw.elapsedMilliseconds();
+        };
+
+        auto stageIntegratePositionsAndSleep = [&]() {
+            axiontela::Stopwatch sw;
+            auto integrateRange = [&](usize bIdx, usize eIdx) {
+                for (usize i = bIdx; i < eIdx; ++i) {
+                    BodyRecord3D& b = bodyVals[i];
+                    if (!b.active) {
+                        continue;
+                    }
+                    if (b.type == BodyType::Kinematic) {
+                        b.xf.position = b.xf.position + b.linearVelocity * dt;
+                        b.xf.rotation = integrateRotation(b.xf.rotation, b.angularVelocity, dt);
+                    } else if (b.type == BodyType::Dynamic && b.awake) {
+                        b.applyAxisLocksToVelocity();
+                        const Vec3 totalLin = b.linearVelocity + b.pseudoLinearVelocity;
+                        const Vec3 totalAng = b.angularVelocity + b.pseudoAngularVelocity;
+                        const Vec3 oldWorldCom = b.worldCom();
+                        b.xf.rotation = integrateRotation(b.xf.rotation, totalAng, dt);
+                        const Vec3 newWorldCom = oldWorldCom + totalLin * dt;
+                        b.xf.position = newWorldCom - b.xf.rotateVec(b.localCom);
+                        b.updateWorldInertia();
+
+                        if (settings.allowSleeping && b.allowSleep) {
+                            const f32 linSq = lengthSquared(b.linearVelocity);
+                            const f32 angSq = lengthSquared(b.angularVelocity);
+                            if (linSq <= settings.tolerance.sleepLinearThreshold * settings.tolerance.sleepLinearThreshold &&
+                                angSq <= settings.tolerance.sleepAngularThreshold * settings.tolerance.sleepAngularThreshold) {
+                                b.sleepTimer += dt;
+                            } else {
+                                b.sleepTimer = 0.f;
+                            }
+                        } else {
+                            b.sleepTimer = 0.f;
+                        }
+                    }
+                }
+            };
+            if (canRunParallel(bodyCount, 256)) {
+                axiontela::parallelFor(jobSystem.get(), bodyCount, 128, integrateRange);
+                totalTasks += jobSystem->workerCount() + 1;
+            } else {
+                integrateRange(0, bodyCount);
+                ++totalTasks;
+            }
+
+            if (settings.allowSleeping) {
+                for (const detail::IslandRange& isl : islandBuilder.islands) {
+                    f32 minSleep = kMaxFloat;
+                    bool canSleep = true;
+                    bool anyAwake = false;
+                    for (u32 k = 0; k < isl.bodyCount; ++k) {
+                        const BodyRecord3D& b = bodyVals[islandBuilder.islandBodies[isl.bodyOffset + k]];
+                        if (!b.allowSleep) {
+                            canSleep = false;
+                            break;
+                        }
+                        if (b.awake) {
+                            anyAwake = true;
+                            minSleep = std::min(minSleep, b.sleepTimer);
+                        }
+                    }
+                    if (canSleep && anyAwake && minSleep >= settings.tolerance.sleepTimeThreshold) {
+                        for (u32 k = 0; k < isl.bodyCount; ++k) {
+                            BodyRecord3D& b = bodyVals[islandBuilder.islandBodies[isl.bodyOffset + k]];
+                            if (b.awake) {
+                                b.awake = false;
+                                b.linearVelocity = {};
+                                b.angularVelocity = {};
+                                pendingSleepEvents.push_back({BodySleepEventKind::Sleep, b.id});
+                            }
+                        }
+                    }
+                }
+            }
+
+            for (ColliderRecord3D& col : colliders) {
+                const BodyRecord3D* body = bodies.find(col.body);
+                if (!body || !body->active || body->type == BodyType::Static) {
+                    continue;
+                }
+                syncColliderProxy(col, *body, body->xf.position - body->prevPosition, false);
+            }
+            integratePosMs = sw.elapsedMilliseconds();
+        };
+
+        if (jobSystem && jobSystem->workerCount() > 0 && settings.executionMode != ExecutionMode::Sequential) {
+            axiontela::TaskGraph graph;
+            const auto n1 = graph.addNode(stageIntegrateForces, axiontela::TaskPriority::High);
+            const auto n2 = graph.addNode(stageBroadPhase, axiontela::TaskPriority::High);
+            const auto n3 = graph.addNode(stageNarrowPhase, axiontela::TaskPriority::High);
+            const auto n4 = graph.addNode(stageIslandsAndSolve, axiontela::TaskPriority::High);
+            const auto n5 = graph.addNode(stageIntegratePositionsAndSleep, axiontela::TaskPriority::High);
+            (void)graph.addDependency(n1, n2);
+            (void)graph.addDependency(n2, n3);
+            (void)graph.addDependency(n3, n4);
+            (void)graph.addDependency(n4, n5);
+            (void)graph.run(*jobSystem);
+        } else {
+            stageIntegrateForces();
+            stageBroadPhase();
+            stageNarrowPhase();
+            stageIslandsAndSolve();
+            stageIntegratePositionsAndSleep();
+        }
+
         for (const ContactManifold3D& m : manifolds) {
             if (m.isTrigger) {
                 const TriggerEventKind kind = m.lifetime == 1 ? TriggerEventKind::Enter : TriggerEventKind::Stay;
@@ -1138,7 +1328,6 @@ struct PhysicsWorld3D::Impl {
                     {kind, m.bodyA, m.bodyB, m.colliderA, m.colliderB, m.normal, maxPen, totalImp, m.pointCount});
             }
         }
-
         for (auto it = contactCache.begin(); it != contactCache.end();) {
             if (!it->second.activeThisStep) {
                 const ContactManifold3D& m = it->second.manifold;
@@ -1155,24 +1344,57 @@ struct PhysicsWorld3D::Impl {
             }
         }
 
+        u32 staticCnt = 0, kinCnt = 0, dynCnt = 0, activeCnt = 0, sleepCnt = 0;
+        for (const BodyRecord3D& b : bodyVals) {
+            if (b.type == BodyType::Static) {
+                ++staticCnt;
+            } else if (b.type == BodyType::Kinematic) {
+                ++kinCnt;
+                if (b.active) {
+                    ++activeCnt;
+                }
+            } else {
+                ++dynCnt;
+                if (b.active) {
+                    if (b.awake) {
+                        ++activeCnt;
+                    } else {
+                        ++sleepCnt;
+                    }
+                }
+            }
+        }
         ++stats.stepCount;
-        stats.bodyCount = static_cast<u32>(bodies.size());
+        stats.bodyCount = static_cast<u32>(bodyCount);
         stats.staticBodyCount = staticCnt;
         stats.kinematicBodyCount = kinCnt;
         stats.dynamicBodyCount = dynCnt;
         stats.activeBodyCount = activeCnt;
         stats.sleepingBodyCount = sleepCnt;
         stats.colliderCount = static_cast<u32>(colliders.size());
+        stats.broadPhaseProxyCount = broadPhase.proxyCount();
+        stats.broadPhaseCandidateCount = static_cast<u32>(pairs.size());
+        stats.narrowPhasePairCount = narrowTested;
         stats.manifoldCount = static_cast<u32>(manifolds.size());
         u32 totalPts = 0;
         for (const auto& m : manifolds) {
             totalPts += m.pointCount;
         }
         stats.contactPointCount = totalPts;
+        stats.constraintCount = activeConstraints;
+        stats.islandCount = static_cast<u32>(islandBuilder.islands.size());
+        stats.solverIterations = settings.velocityIterations;
+        stats.workerCount = jobSystem ? jobSystem->workerCount() : 0u;
+        stats.taskCount = totalTasks;
+        stats.broadPhaseTimeMs = bpMs;
+        stats.narrowPhaseTimeMs = npMs;
+        stats.islandBuildTimeMs = islMs;
+        stats.solverTimeMs = solverMs;
+        stats.integrateTimeMs = integrateForceMs + integratePosMs;
         stats.frameArenaBytesUsed = frameArena.bytesUsed();
         stats.frameArenaBytesReserved = frameArena.bytesReserved();
         stats.estimatedBodyStorageBytes =
-            bodies.size() * sizeof(BodyRecord3D) + colliders.size() * sizeof(ColliderRecord3D);
+            bodyCount * sizeof(BodyRecord3D) + colliders.size() * sizeof(ColliderRecord3D);
         stats.stepTimeMs = stepSw.elapsedMilliseconds();
 
         if (callbacks.onCollision) {
@@ -1211,6 +1433,7 @@ Status PhysicsWorld3D::setSettings(const PhysicsSettings& settings) noexcept {
         return makeError(ErrorCode::InvalidArgument, "Invalid PhysicsSettings");
     }
     m_impl->settings = settings;
+    m_impl->rebuildJobSystem();
     return {};
 }
 
@@ -1234,6 +1457,71 @@ bool PhysicsWorld3D::isLocked() const noexcept {
 
 PhysicsStatistics PhysicsWorld3D::statistics() const noexcept {
     return m_impl->stats;
+}
+
+Status PhysicsWorld3D::applyCommands(const PhysicsCommandBuffer3D& buffer) {
+    if (m_impl->locked) {
+        return makeError(ErrorCode::PermissionDenied, "PhysicsWorld3D is locked");
+    }
+    for (const PhysicsCommand3D& c : buffer.commands()) {
+        switch (c.kind) {
+        case PhysicsCommandKind::CreateBody:
+            (void)createBody(c.bodyDesc);
+            break;
+        case PhysicsCommandKind::DestroyBody:
+            (void)destroyBody(c.body);
+            break;
+        case PhysicsCommandKind::AddCollider:
+            (void)addCollider(c.body, c.colliderDesc);
+            break;
+        case PhysicsCommandKind::RemoveCollider:
+            (void)removeCollider(c.collider);
+            break;
+        case PhysicsCommandKind::ApplyForce:
+            (void)applyForce(c.body, c.vecA);
+            break;
+        case PhysicsCommandKind::ApplyForceAtPoint:
+            (void)applyForceAtPoint(c.body, c.vecA, c.vecB);
+            break;
+        case PhysicsCommandKind::ApplyTorque:
+            (void)applyTorque(c.body, c.vecA);
+            break;
+        case PhysicsCommandKind::ApplyLinearImpulse:
+            (void)applyLinearImpulse(c.body, c.vecA);
+            break;
+        case PhysicsCommandKind::ApplyImpulseAtPoint:
+            (void)applyImpulseAtPoint(c.body, c.vecA, c.vecB);
+            break;
+        case PhysicsCommandKind::ApplyAngularImpulse:
+            (void)applyAngularImpulse(c.body, c.vecA);
+            break;
+        case PhysicsCommandKind::Teleport:
+            (void)teleport(c.body, c.vecA, c.quat);
+            break;
+        case PhysicsCommandKind::SetLinearVelocity:
+            (void)setLinearVelocity(c.body, c.vecA);
+            break;
+        case PhysicsCommandKind::SetAngularVelocity:
+            (void)setAngularVelocity(c.body, c.vecA);
+            break;
+        case PhysicsCommandKind::WakeUp:
+            (void)wakeUp(c.body);
+            break;
+        case PhysicsCommandKind::Sleep:
+            (void)sleep(c.body);
+            break;
+        case PhysicsCommandKind::SetActive:
+            (void)setActive(c.body, c.flag);
+            break;
+        case PhysicsCommandKind::SetColliderMaterial:
+            (void)setColliderMaterial(c.collider, c.material);
+            break;
+        case PhysicsCommandKind::SetColliderFilter:
+            (void)setColliderFilter(c.collider, c.filter);
+            break;
+        }
+    }
+    return {};
 }
 
 Result<u32> PhysicsWorld3D::step(f32 dt) {
@@ -1777,7 +2065,6 @@ std::span<const ContactManifold3D> PhysicsWorld3D::contactManifolds() const noex
     return m_impl->manifolds;
 }
 
-// --- 공간 질의 ---------------------------------------------------------------
 std::optional<RaycastHit3D> PhysicsWorld3D::raycastClosest(Vec3 origin, Vec3 direction, f32 maxDistance,
                                                            const QueryFilter3D& filter) const {
     const f32 dLen = length(direction);
@@ -2045,8 +2332,33 @@ std::optional<ClosestPointHit3D> PhysicsWorld3D::closestPoint(Vec3 point, f32 ma
 void PhysicsWorld3D::batchRaycastClosest(std::span<const Ray3D> rays, std::span<std::optional<RaycastHit3D>> outHits,
                                          const QueryFilter3D& filter) const {
     const usize count = std::min(rays.size(), outHits.size());
-    for (usize i = 0; i < count; ++i) {
-        outHits[i] = raycastClosest(rays[i].origin, rays[i].direction, rays[i].maxDistance, filter);
+    if (m_impl->canRunParallel(count, 128)) {
+        axiontela::parallelFor(m_impl->jobSystem.get(), count, 64, [&](usize b, usize e) {
+            for (usize i = b; i < e; ++i) {
+                outHits[i] = raycastClosest(rays[i].origin, rays[i].direction, rays[i].maxDistance, filter);
+            }
+        });
+    } else {
+        for (usize i = 0; i < count; ++i) {
+            outHits[i] = raycastClosest(rays[i].origin, rays[i].direction, rays[i].maxDistance, filter);
+        }
+    }
+}
+
+void PhysicsWorld3D::batchClosestPoint(std::span<const Vec3> points, f32 maxDistance,
+                                       std::span<std::optional<ClosestPointHit3D>> outHits,
+                                       const QueryFilter3D& filter) const {
+    const usize count = std::min(points.size(), outHits.size());
+    if (m_impl->canRunParallel(count, 128)) {
+        axiontela::parallelFor(m_impl->jobSystem.get(), count, 64, [&](usize b, usize e) {
+            for (usize i = b; i < e; ++i) {
+                outHits[i] = closestPoint(points[i], maxDistance, filter);
+            }
+        });
+    } else {
+        for (usize i = 0; i < count; ++i) {
+            outHits[i] = closestPoint(points[i], maxDistance, filter);
+        }
     }
 }
 

@@ -548,6 +548,45 @@ void DynamicTree2D::computePairsForProxies(std::span<const i32> movedProxies,
     deduplicatePairs(outPairs);
 }
 
+void DynamicTree2D::collectLeaves(std::vector<i32>& outLeaves) const {
+    outLeaves.clear();
+    outLeaves.reserve(m_proxyCount);
+    for (usize i = 0; i < m_nodes.size(); ++i) {
+        if (m_nodes[i].height == 0) {
+            outLeaves.push_back(static_cast<i32>(i));
+        }
+    }
+}
+
+void DynamicTree2D::computePairsForLeafRange(std::span<const i32> leaves, std::vector<BroadPhasePair>& outPairs) const {
+    outPairs.clear();
+    if (m_root == kNullProxy || leaves.empty()) {
+        return;
+    }
+    axiontela::SmallVector<i32, 64> stack;
+    for (const i32 proxyA : leaves) {
+        const Node& leaf = m_nodes[proxyA];
+        stack.clear();
+        stack.push_back(m_root);
+        while (!stack.empty()) {
+            const i32 id = stack.back();
+            stack.pop_back();
+            const Node& node = m_nodes[id];
+            if (!node.aabb.overlaps(leaf.aabb)) {
+                continue;
+            }
+            if (node.isLeaf()) {
+                if (proxyA < id) {
+                    outPairs.push_back({static_cast<u32>(proxyA), static_cast<u32>(id), leaf.userData, node.userData});
+                }
+            } else {
+                stack.push_back(node.left);
+                stack.push_back(node.right);
+            }
+        }
+    }
+}
+
 // ================================================================ DynamicTree3D
 DynamicTree3D::DynamicTree3D(u32 initialCapacity) {
     const u32 cap = std::max(initialCapacity, 16u);
@@ -901,6 +940,45 @@ void DynamicTree3D::computePairsForProxies(std::span<const i32> movedProxies,
         }
     }
     deduplicatePairs(outPairs);
+}
+
+void DynamicTree3D::collectLeaves(std::vector<i32>& outLeaves) const {
+    outLeaves.clear();
+    outLeaves.reserve(m_proxyCount);
+    for (usize i = 0; i < m_nodes.size(); ++i) {
+        if (m_nodes[i].height == 0) {
+            outLeaves.push_back(static_cast<i32>(i));
+        }
+    }
+}
+
+void DynamicTree3D::computePairsForLeafRange(std::span<const i32> leaves, std::vector<BroadPhasePair>& outPairs) const {
+    outPairs.clear();
+    if (m_root == kNullProxy || leaves.empty()) {
+        return;
+    }
+    axiontela::SmallVector<i32, 64> stack;
+    for (const i32 proxyA : leaves) {
+        const Node& leaf = m_nodes[proxyA];
+        stack.clear();
+        stack.push_back(m_root);
+        while (!stack.empty()) {
+            const i32 id = stack.back();
+            stack.pop_back();
+            const Node& node = m_nodes[id];
+            if (!node.aabb.overlaps(leaf.aabb)) {
+                continue;
+            }
+            if (node.isLeaf()) {
+                if (proxyA < id) {
+                    outPairs.push_back({static_cast<u32>(proxyA), static_cast<u32>(id), leaf.userData, node.userData});
+                }
+            } else {
+                stack.push_back(node.left);
+                stack.push_back(node.right);
+            }
+        }
+    }
 }
 
 } // namespace dynamoryta::inline DYNAMORYTA_ABI_NAMESPACE

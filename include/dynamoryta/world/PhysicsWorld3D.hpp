@@ -15,6 +15,7 @@
 #include <dynamoryta/core/Types.hpp>
 #include <dynamoryta/dynamics/RigidBody.hpp>
 #include <dynamoryta/query/Query.hpp>
+#include <dynamoryta/simulation/CommandBuffer.hpp>
 #include <dynamoryta/world/Events.hpp>
 
 namespace dynamoryta::inline DYNAMORYTA_ABI_NAMESPACE {
@@ -38,6 +39,7 @@ public:
     [[nodiscard]] PhysicsStatistics statistics() const noexcept;
 
     // --- 시뮬레이션 ----------------------------------------------------------
+    [[nodiscard]] Status applyCommands(const PhysicsCommandBuffer3D& buffer);
     [[nodiscard]] Result<u32> step(f32 dt);
     [[nodiscard]] Status stepFixed(f32 fixedDt);
     void clear();
@@ -108,9 +110,12 @@ public:
     [[nodiscard]] std::optional<ClosestPointHit3D> closestPoint(Vec3 point, f32 maxDistance,
                                                                 const QueryFilter3D& filter = {}) const;
 
-    // 배치 광선 질의 (v0.3.0 병렬 처리 지원)
+    // 배치 공간 질의 (v0.3.0 병렬 처리 지원)
     void batchRaycastClosest(std::span<const Ray3D> rays, std::span<std::optional<RaycastHit3D>> outHits,
                              const QueryFilter3D& filter = {}) const;
+    void batchClosestPoint(std::span<const Vec3> points, f32 maxDistance,
+                           std::span<std::optional<ClosestPointHit3D>> outHits,
+                           const QueryFilter3D& filter = {}) const;
 
 private:
     struct Impl;

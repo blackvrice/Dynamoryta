@@ -12,6 +12,7 @@
 #include <dynamoryta/dynamics/VelocityCommand2D.hpp>
 #include <dynamoryta/materials/Material.hpp>
 #include <dynamoryta/query/Query.hpp>
+#include <dynamoryta/simulation/CommandBuffer.hpp>
 #include <dynamoryta/spatial/BroadPhase.hpp>
 #include <dynamoryta/world/Events.hpp>
 #include <dynamoryta/world/PhysicsWorld2D.hpp>

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(Dynamoryta VERSION 0.2.0 DESCRIPTION "Cross-platform C++23 2D/3D rigid body physics SDK" LANGUAGES CXX)
+project(Dynamoryta VERSION 0.3.0 DESCRIPTION "Cross-platform C++23 2D/3D rigid body physics SDK" LANGUAGES CXX)
 
 # Dynamoryta — 독립 C++23 물리 SDK (Axiontela 기반). docs/ARCHITECTURE.md
 # 공개 타깃은 하나: Dynamoryta::Physics. 내부 모듈 (core · collision · spatial · solver · ...) 은 디렉터리로 나누고
