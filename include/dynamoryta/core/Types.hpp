@@ -19,12 +19,21 @@ using axiontela::Error;
 using axiontela::ErrorCode;
 using axiontela::makeError;
 using axiontela::Result;
+using PhysicsError = Error;
+template <class T>
+using PhysicsResult = Result<T>;
 using Status = Result<void>;
 
 // 세대 핸들 — 슬롯이 재사용되면 generation 이 바뀌어 옛 핸들은 NotFound 가 된다
 using BodyId = axiontela::Handle<struct BodyTag>;
+using ColliderId = axiontela::Handle<struct ColliderTag>;
 using JointId = axiontela::Handle<struct JointTag>;
+using ConstraintId = axiontela::Handle<struct ConstraintTag>;
+using ContactId = axiontela::Handle<struct ContactTag>;
+using WorldId = axiontela::Handle<struct WorldTag>;
+using IslandId = axiontela::Handle<struct IslandTag>;
 using BodyId2D = axiontela::Handle<struct Body2DTag>;
+using ColliderId2D = axiontela::Handle<struct Collider2DTag>;
 using JointId2D = axiontela::Handle<struct Joint2DTag>;
 
 enum class BodyType : u8 {

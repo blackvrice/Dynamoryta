@@ -1,12 +1,17 @@
-# Dynamoryta::Physics — 하나의 라이브러리. 모듈은 디렉터리 (core · collision · dynamics · ...) 로 나눈다.
+# Dynamoryta::Physics — 하나의 라이브러리. 모듈은 디렉터리 (core · collision · spatial · dynamics · world · ...) 로 나눈다.
 add_library(DynamorytaPhysics
     core/Version.cpp
     collision/Circle2D.cpp
+    collision/Shape2D.cpp
+    collision/Contact2D.cpp
     collision/Shape3D.cpp
     collision/ConvexHullBuilder.cpp
     collision/Gjk3D.cpp
     collision/Contact3D.cpp
-    dynamics/VelocityCommand2D.cpp)
+    spatial/DynamicTree.cpp
+    dynamics/VelocityCommand2D.cpp
+    world/PhysicsWorld2D.cpp
+    world/PhysicsWorld3D.cpp)
 add_library(Dynamoryta::Physics ALIAS DynamorytaPhysics)
 set_target_properties(DynamorytaPhysics PROPERTIES
     EXPORT_NAME Physics

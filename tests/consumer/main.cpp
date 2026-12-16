@@ -1,4 +1,4 @@
-// Dynamoryta::Physics 만 링크한 외부 소비자: 2D 원 커널과 3D 형상 · 충돌 API 를 패키지 헤더 · 라이브러리로 호출한다.
+// Dynamoryta::Physics 만 링크한 외부 소비자: 2D 원 커널 · 3D 형상 · 2D/3D PhysicsWorld API 를 패키지 헤더 · 라이브러리로 호출한다.
 #include <dynamoryta/physics.hpp>
 
 #include <cmath>
@@ -17,6 +17,7 @@ int main() {
         std::puts("header/library version mismatch");
         return 1;
     }
+    // 1) v0.1.0 Sandbox 호환 커널
     const CircleOverlap o = circleOverlapPush({0.0f, 0.0f}, 0.5f, 1, {0.6f, 0.0f}, 0.5f, 2);
     if (!o.overlapping || std::fabs(o.push.x + 0.2f) > 1e-6f) {
         std::puts("circleOverlapPush failed");
@@ -42,7 +43,40 @@ int main() {
         std::puts("computeMass failed");
         return 1;
     }
-    std::printf("Dynamoryta %d.%d.%d consumer OK (sphere mass %.3f)\n", linkedVersion().major, linkedVersion().minor,
-                linkedVersion().patch, static_cast<double>(m.mass));
+
+    // 2) v0.2.0+ PhysicsWorld2D & PhysicsWorld3D
+    {
+        PhysicsWorld2D w2d;
+        BodyDesc2D b{};
+        b.position = {0.f, 5.f};
+        b.shape = CircleShape(0.5f);
+        auto id = w2d.createBody(b);
+        if (!id || !w2d.stepFixed(1.f / 60.f)) {
+            std::puts("PhysicsWorld2D consumer check failed");
+            return 1;
+        }
+        if (!(w2d.position(*id)->y < 5.f)) {
+            std::puts("PhysicsWorld2D gravity check failed");
+            return 1;
+        }
+    }
+    {
+        PhysicsWorld3D w3d;
+        BodyDesc3D b{};
+        b.position = {0.f, 5.f, 0.f};
+        b.shape = SphereShape(0.5f);
+        auto id = w3d.createBody(b);
+        if (!id || !w3d.stepFixed(1.f / 60.f)) {
+            std::puts("PhysicsWorld3D consumer check failed");
+            return 1;
+        }
+        if (!(w3d.position(*id)->y < 5.f)) {
+            std::puts("PhysicsWorld3D gravity check failed");
+            return 1;
+        }
+    }
+
+    std::printf("Dynamoryta %d.%d.%d consumer OK (Axiontela %s, sphere mass %.3f)\n", linkedVersion().major,
+                linkedVersion().minor, linkedVersion().patch, kAxiontelaVersionString, static_cast<double>(m.mass));
     return 0;
 }

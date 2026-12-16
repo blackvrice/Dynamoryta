@@ -14,7 +14,7 @@ if(DYNAMORYTA_CONSUMER_MODE STREQUAL "LOCKFILE")
     include("${DYNAMORYTA_DEPENDENCY_SCRIPT}")
     dynamoryta_dependency(MODE PACKAGE LOCKFILE "${DYNAMORYTA_CONSUMER_LOCKFILE}" COMPONENTS Physics)
 else()
-    find_package(Dynamoryta 0.1 CONFIG REQUIRED COMPONENTS Physics)
+    find_package(Dynamoryta CONFIG REQUIRED COMPONENTS Physics)
 endif()
 
 add_executable(consumer_physics main.cpp)

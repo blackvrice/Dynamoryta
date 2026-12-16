@@ -18,16 +18,25 @@ enum class CombineMode : u8 {
 };
 
 struct Material {
-    f32 staticFriction = 0.6f;  // 상대 미끄럼 속도가 작을 때 (kStaticFrictionSpeed 아래) 쓰는 마찰 계수
-    f32 dynamicFriction = 0.5f; // 미끄러질 때의 마찰 계수
-    f32 restitution = 0.f;      // 반발 계수 0 ~ 1
-    f32 density = 1000.f;       // kg/m³ (2D 는 kg/m²) — 질량 자동 계산에 쓴다
-    Vec3 surfaceVelocity{};     // 접촉면 위의 표면 속도 (컨베이어 벨트). 모양의 로컬 좌표. 2D 는 x, y 만
+    f32 staticFriction = 0.6f;   // 상대 미끄럼 속도가 작을 때 (kStaticFrictionSpeed 아래) 쓰는 마찰 계수 [0, ∞)
+    f32 dynamicFriction = 0.5f;  // 미끄러질 때의 마찰 계수 [0, ∞)
+    f32 rollingFriction = 0.f;   // 구름 마찰 계수 [0, ∞)
+    f32 restitution = 0.f;       // 반발 계수 [0, 1]
+    f32 density = 1000.f;        // kg/m³ (2D 는 kg/m²) — 질량 자동 계산에 쓴다 (> 0)
+    Vec3 surfaceVelocity{};      // 접촉면 위의 표면 속도 (컨베이어 벨트). 모양의 로컬 좌표. 2D 는 x, y 만
     CombineMode frictionCombine = CombineMode::Average;
     CombineMode restitutionCombine = CombineMode::Maximum;
 
     friend constexpr bool operator==(const Material&, const Material&) noexcept = default;
 };
+
+// 재질 파라미터 유효성 검증 (NaN · Infinity · 음수 마찰/밀도 · 반발 범위 밖 거부)
+[[nodiscard]] inline bool isValidMaterial(const Material& m) noexcept {
+    return isFinite(m.staticFriction) && m.staticFriction >= 0.f && isFinite(m.dynamicFriction) &&
+           m.dynamicFriction >= 0.f && isFinite(m.rollingFriction) && m.rollingFriction >= 0.f &&
+           isFinite(m.restitution) && m.restitution >= 0.f && m.restitution <= 1.f && isFinite(m.density) &&
+           m.density > 0.f && isFinite(m.surfaceVelocity);
+}
 
 // 혼합 결과 (접촉 하나에 쓰는 값)
 struct CombinedMaterial {
