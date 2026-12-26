@@ -37,7 +37,8 @@ set_tests_properties(ModuleDeps PROPERTIES LABELS "module")
 
 # Sandbox (Genesyra) 호환 — 추출 전 원본 식과 비트 비교
 add_executable(DynamorytaTestsCompatibility compatibility/test_sandbox_circle.cpp)
-target_link_libraries(DynamorytaTestsCompatibility PRIVATE Dynamoryta::Physics dynamoryta_doctest_main dynamoryta_warnings)
+# 원본 식 (oracle) 도 라이브러리와 같은 부동소수점 규칙으로 컴파일해야 비트가 같다 (arm64 는 기본으로 FMA 축약을 한다)
+target_link_libraries(DynamorytaTestsCompatibility PRIVATE Dynamoryta::Physics dynamoryta_doctest_main dynamoryta_warnings dynamoryta_fp)
 add_test(NAME Compatibility COMMAND DynamorytaTestsCompatibility --no-intro=true)
 set_tests_properties(Compatibility PROPERTIES LABELS "compatibility")
 

@@ -66,6 +66,7 @@
     { "name": "linux-gcc-debug", "configurePreset": "linux-gcc", "configuration": "Debug" },
     { "name": "linux-gcc-release", "configurePreset": "linux-gcc", "configuration": "Release" },
     { "name": "linux-clang-debug", "configurePreset": "linux-clang", "configuration": "Debug" },
+    { "name": "linux-clang-release", "configurePreset": "linux-clang", "configuration": "Release" },
     { "name": "linux-clang-asan-debug", "configurePreset": "linux-clang-asan", "configuration": "Debug" },
     { "name": "macos-appleclang-debug", "configurePreset": "macos-appleclang", "configuration": "Debug" },
     { "name": "macos-appleclang-release", "configurePreset": "macos-appleclang", "configuration": "Release" }
@@ -78,6 +79,7 @@
     { "name": "linux-gcc-debug", "configurePreset": "linux-gcc", "configuration": "Debug", "output": { "outputOnFailure": true } },
     { "name": "linux-gcc-release", "configurePreset": "linux-gcc", "configuration": "Release", "output": { "outputOnFailure": true } },
     { "name": "linux-clang-debug", "configurePreset": "linux-clang", "configuration": "Debug", "output": { "outputOnFailure": true } },
+    { "name": "linux-clang-release", "configurePreset": "linux-clang", "configuration": "Release", "output": { "outputOnFailure": true } },
     { "name": "linux-clang-asan-debug", "configurePreset": "linux-clang-asan", "configuration": "Debug", "output": { "outputOnFailure": true } },
     { "name": "macos-appleclang-debug", "configurePreset": "macos-appleclang", "configuration": "Debug", "output": { "outputOnFailure": true } },
     { "name": "macos-appleclang-release", "configurePreset": "macos-appleclang", "configuration": "Release", "output": { "outputOnFailure": true } }
