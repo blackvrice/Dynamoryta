@@ -6,7 +6,7 @@ target_compile_features(dynamoryta_doctest_main PUBLIC cxx_std_23)
 target_compile_options(dynamoryta_doctest_main PUBLIC "$<$<CXX_COMPILER_ID:MSVC>:/utf-8>")
 
 # 단위 시험 (내부 헤더 src/ 도 본다 — 정적 빌드에서만: 공유 빌드에서는 내부 기호가 숨겨진다)
-set(_dyn_unit unit/test_shape3d.cpp unit/test_broadphase.cpp)
+set(_dyn_unit unit/test_shape3d.cpp unit/test_broadphase.cpp unit/test_v0_4.cpp)
 if(NOT BUILD_SHARED_LIBS)
     list(APPEND _dyn_unit unit/test_collision3d.cpp unit/test_shape2d_contact2d.cpp)
 endif()

@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.28)
-project(Dynamoryta VERSION 0.3.0 DESCRIPTION "Cross-platform C++23 2D/3D rigid body physics SDK" LANGUAGES CXX)
+project(Dynamoryta VERSION 0.4.0 DESCRIPTION "Cross-platform C++23 2D/3D rigid body physics SDK" LANGUAGES CXX)
 
 # Dynamoryta — 독립 C++23 물리 SDK (Axiontela 기반). docs/ARCHITECTURE.md
 # 공개 타깃은 하나: Dynamoryta::Physics. 내부 모듈 (core · collision · spatial · solver · ...) 은 디렉터리로 나누고
@@ -55,8 +55,10 @@ else()
     include("${Axiontela_DIR}/AxiontelaConfigVersion.cmake")
     set(Axiontela_VERSION "${PACKAGE_VERSION}")
 endif()
-if(NOT Axiontela_VERSION VERSION_EQUAL DYNAMORYTA_AXIONTELA_VERSION)
-    message(FATAL_ERROR "Dynamoryta: Axiontela ${Axiontela_VERSION} found, lock file pins ${DYNAMORYTA_AXIONTELA_VERSION}")
+string(REGEX MATCH "^[0-9]+\\.[0-9]+" _ax_found_mm "${Axiontela_VERSION}")
+string(REGEX MATCH "^[0-9]+\\.[0-9]+" _ax_lock_mm "${DYNAMORYTA_AXIONTELA_VERSION}")
+if(NOT _ax_found_mm STREQUAL _ax_lock_mm)
+    message(FATAL_ERROR "Dynamoryta: Axiontela ${Axiontela_VERSION} found, lock file requires ${_ax_lock_mm}.x ABI")
 endif()
 
 # --- 버전 헤더 (설치된다) -------------------------------------------------
